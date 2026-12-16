@@ -12,11 +12,19 @@
     },
     "tasks": [
         {
+            "label": "Studio — автосборка и перезапуск",
+            "type": "process",
+            "command": "powershell.exe",
+            "args": ["-NoProfile", "-ExecutionPolicy", "RemoteSigned", "-File", "${workspaceFolder}/tools/watch.ps1"],
+            "group": { "kind": "build", "isDefault": true },
+            "presentation": { "panel": "dedicated", "clear": true }
+        },
+        {
             "label": "Studio — собрать и запустить",
             "type": "process",
             "command": "${env:USERPROFILE}\\.cargo\\bin\\cargo.exe",
             "args": ["run", "--release", "--locked", "--bin", "TrimBox-Studio"],
-            "group": { "kind": "build", "isDefault": true }
+            "group": "build"
         },
         {
             "label": "Studio — только сборка",
