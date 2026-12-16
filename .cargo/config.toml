@@ -1,0 +1,12 @@
+# GNU dlltool cannot read Cyrillic paths. Keep only the final binaries in target.
+[build]
+build-dir = "{cargo-cache-home}/trimbox/{workspace-path-hash}"
+jobs = 4
+
+# Use the linker supplied with Rust for Windows GNU.
+[target.x86_64-pc-windows-gnu]
+linker = "rust-lld.exe"
+
+[profile.dev]
+debug = 0
+incremental = false

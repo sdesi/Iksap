@@ -1,0 +1,42 @@
+{
+    "version": "2.0.0",
+    "options": {
+        "cwd": "${workspaceFolder}/source",
+        "env": {
+            "PATH": "${env:USERPROFILE}\\.cargo\\bin;${env:USERPROFILE}\\AppData\\Local\\TrimBox\\tools\\mingw64\\bin;${env:PATH}"
+        }
+    },
+    "problemMatcher": {
+        "base": "$rustc",
+        "fileLocation": ["relative", "${workspaceFolder}/source"]
+    },
+    "tasks": [
+        {
+            "label": "Studio — собрать и запустить",
+            "type": "process",
+            "command": "${env:USERPROFILE}\\.cargo\\bin\\cargo.exe",
+            "args": ["run", "--release", "--locked", "--bin", "TrimBox-Studio"],
+            "group": { "kind": "build", "isDefault": true }
+        },
+        {
+            "label": "Studio — только сборка",
+            "type": "process",
+            "command": "${env:USERPROFILE}\\.cargo\\bin\\cargo.exe",
+            "args": ["build", "--release", "--locked", "--bin", "TrimBox-Studio"],
+            "group": "build"
+        },
+        {
+            "label": "Studio — открыть тестовый PDF",
+            "type": "process",
+            "command": "${env:USERPROFILE}\\.cargo\\bin\\cargo.exe",
+            "args": ["run", "--release", "--locked", "--bin", "TrimBox-Studio", "--", "../Example.pdf"]
+        },
+        {
+            "label": "Studio — проверить тесты",
+            "type": "process",
+            "command": "${env:USERPROFILE}\\.cargo\\bin\\cargo.exe",
+            "args": ["test", "--release", "--locked"],
+            "group": { "kind": "test", "isDefault": true }
+        }
+    ]
+}

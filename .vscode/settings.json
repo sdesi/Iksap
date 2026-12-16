@@ -1,0 +1,16 @@
+{
+    "rust-analyzer.linkedProjects": ["source/Cargo.toml"],
+    "rust-analyzer.cargo.extraArgs": ["--locked"],
+    "rust-analyzer.server.extraEnv": {
+        "Path": "${env:USERPROFILE}\\.cargo\\bin;${env:USERPROFILE}\\AppData\\Local\\TrimBox\\tools\\mingw64\\bin;${env:PATH}"
+    },
+    "terminal.integrated.env.windows": {
+        "PATH": "${env:USERPROFILE}\\.cargo\\bin;${env:USERPROFILE}\\AppData\\Local\\TrimBox\\tools\\mingw64\\bin;${env:ProgramFiles}\\Git\\cmd;${env:PATH}"
+    },
+    "files.exclude": {
+        "source/target": true
+    },
+    "files.watcherExclude": {
+        "**/target/**": true
+    }
+}
