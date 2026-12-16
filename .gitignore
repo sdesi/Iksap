@@ -1,0 +1,15 @@
+# Keep print jobs local. Only the two sample PDFs belong in the repository.
+*.[pP][dD][fF]
+!/Example.pdf
+!/source/tests/print.pdf
+*.[aA][iI]
+*.[iI][nN][dD][dD]
+*.[pP][sS][dD]
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.pfx
+*.key
