@@ -12,8 +12,8 @@ sealed class InkMeter : Border
 {
     static readonly FontFamily mono = new FontFamily("IBM Plex Mono, Consolas");
     readonly Border swatch = new Border { Width = 19, Height = 19, CornerRadius = new CornerRadius(3),
-        BorderBrush = Brushes.Gainsboro, BorderThickness = new Thickness(1), Margin = new Thickness(0,0,8,0) };
-    readonly TextBlock mode = new TextBlock { FontSize = 12, Foreground = Brushes.DimGray,
+        BorderBrush = WindowColors.Rule, BorderThickness = new Thickness(1), Margin = new Thickness(0,0,8,0) };
+    readonly TextBlock mode = new TextBlock { FontSize = 12, Foreground = WindowColors.Secondary,
         VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8,0,0,0) };
     readonly TextBlock total = new TextBlock { FontFamily = mono, FontSize = 12,
         VerticalAlignment = VerticalAlignment.Center };
@@ -44,7 +44,7 @@ sealed class InkMeter : Border
         image.MouseLeave += delegate { Clear(); };
         image.SizeChanged += delegate { Refresh(); };
 
-        BorderBrush = new SolidColorBrush(Color.FromRgb(226,228,232));
+        BorderBrush = WindowColors.Rule;
         BorderThickness = new Thickness(0,1,0,0);
         Margin = new Thickness(17,0,17,0);
         Padding = new Thickness(0,12,0,12);
@@ -62,14 +62,14 @@ sealed class InkMeter : Border
         for (int i=0; i<4; i++) {
             var cell = new StackPanel { Orientation = Orientation.Horizontal, Width = 57,
                 HorizontalAlignment = i==0 ? HorizontalAlignment.Left : i==3 ? HorizontalAlignment.Right : HorizontalAlignment.Center };
-            cell.Children.Add(new Border { Background = new SolidColorBrush(colors[i]), Width = 3,
+            cell.Children.Add(new Border { Background = i == 3 ? WindowColors.Text : new SolidColorBrush(colors[i]), Width = 3,
                 Height = 14, Margin = new Thickness(0,0,4,0) });
             values[i] = new TextBlock { FontSize = 13, FontFamily = mono };
             cell.Children.Add(values[i]);
             row.Children.Add(cell);
         }
         body.Children.Add(row);
-        Brush[] primaries = { Brushes.Firebrick, Brushes.SeaGreen, Brushes.RoyalBlue };
+        Brush[] primaries = { WindowColors.Error, WindowColors.Success, WindowColors.Blue };
         for (int i=0; i<3; i++) {
             channels[i] = new TextBlock { FontSize = 13, FontFamily = mono, Foreground = primaries[i], Width = 44,
                 HorizontalAlignment = i==0 ? HorizontalAlignment.Left : i==1 ? HorizontalAlignment.Center : HorizontalAlignment.Right };

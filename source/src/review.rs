@@ -1,4 +1,4 @@
-use crate::{COLORS, batch::File, theme::*};
+use crate::{batch::File, theme::*};
 use eframe::egui::*;
 use std::io::{self, Write};
 use trimbox::{Page, Report};
@@ -133,7 +133,7 @@ fn notes(report: &Report, p: &Page, limit: u32) -> Vec<(usize, &'static str)> {
     issues
 }
 
-pub fn summary(report: &Report, page: usize, limit: u32) -> (String, Color32) {
+pub fn summary(report: &Report, page: usize, limit: u32) -> (String, usize) {
     let mut at = page;
     let mut worst = page_state(report, &report.pages[page], limit);
     for (i, p) in report.pages.iter().enumerate() {
@@ -150,9 +150,9 @@ pub fn summary(report: &Report, page: usize, limit: u32) -> (String, Color32) {
     let prefix = if at != page { format!("Page {} · ", at + 1) } else { String::new() };
     let text = issues.iter().map(|(_, v)| *v).collect::<Vec<_>>().join(" · ");
     if issues.is_empty() {
-        ("Passed".into(), GREEN)
+        ("Passed".into(), 1)
     } else {
-        (prefix + &text, COLORS[worst])
+        (prefix + &text, worst)
     }
 }
 
@@ -183,7 +183,7 @@ pub fn colors_and_fonts(p: &Page) -> (String, String) {
 }
 
 // Один набор подписей и значений для «Всех проверок» и просмотра по пробелу.
-fn values(report: &Report, p: &Page, cells: &[String; 6], limit: u32) -> Vec<(&'static str, String, usize)> {
+pub fn values(report: &Report, p: &Page, cells: &[String; 6], limit: u32) -> Vec<(&'static str, String, usize)> {
     let mut fields = Vec::new();
     let mut row = |label, value: String, level| {
         fields.push((label, value, level));
@@ -247,79 +247,52 @@ pub fn write_preview(mut out: impl Write, file: &File, limit: u32) -> io::Result
     out.flush()
 }
 
-pub fn details(
-    ctx: &Context,
-    name: &str,
-    report: &Report,
-    page: usize,
-    cells: &[String; 6],
-    limit: u32,
-) -> bool {
-    let p = &report.pages[page];
-    let response = Modal::new(Id::new("checks"))
-        .backdrop_color(Color32::from_black_alpha(65))
-        .frame(Frame::new().fill(WHITE).inner_margin(22).corner_radius(12))
-        .show(ctx, |ui| {
-            ui.set_width(620.);
-            let header = ui.allocate_space(vec2(620., 32.)).1;
-            let x = header.left();
-            let y = header.center().y;
-            text(ui.painter(), x, y, "All checks", 21., INK);
-            let close = action(ui, rect(header.right() - 34., y - 15., 34., 30.), "close", "", "Close", true);
-            fit(ui.painter(), x, y+31., 610., &format!("{name}  ·  Page {} of {}", page+1, report.pages.len()),
-                FontId::proportional(15.), MUTED);
-            ui.add_space(29.);
-            ui.separator();
-            let height = (ctx.screen_rect().height()-170.).min(620.);
-            ui.style_mut().spacing.scroll.floating = false;
-            ui.style_mut().spacing.scroll.bar_width = 5.;
-            ScrollArea::vertical().id_salt(("checks",page,name))
-                .min_scrolled_height(height).max_height(height).show(ui, |ui| {
-                    ui.set_width(596.);
-                    ui.spacing_mut().item_spacing.y = 7.;
-                    let problems = notes(report, p, limit);
-                    if problems.is_empty() {
-                        ui.colored_label(GREEN, "No issues found");
+pub fn columns(ui: &mut Ui, area: Rect, path: &std::path::Path, report: &Report,
+    index: usize, cells: &[String;6], limit:u32) {
+    let page = &report.pages[index];
+    let colors = palette(ui.visuals().dark_mode);
+    let mut groups = [Vec::new(),Vec::new(),Vec::new(),Vec::new()];
+    for (label,value,level) in values(report,page,cells,limit).into_iter().skip(1) {
+        let group = match label {
+            "ICC profile" | "Object colors" | "Max. CMYK" => 1,
+            "Live text" | "Fonts" | "Rich black text" => 2,
+            "Overprint" | "White overprint" | "Transparency" => 3,
+            _ => 0,
+        };
+        groups[group].push((label,value,colors.status[level]));
+    }
+    let columns = [
+        ("Page & images",groups[0].as_slice()),("Color",&groups[1]),
+        ("Text",&groups[2]),("Print",&groups[3]),
+    ];
+    let width = area.width()/3.;
+    ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
+        ui.set_clip_rect(area);
+        ui.style_mut().always_scroll_the_only_direction = true;
+        ui.style_mut().spacing.scroll.bar_width = 5.;
+        ScrollArea::horizontal().id_salt(("properties",path,index))
+            .scroll_bar_visibility(scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .auto_shrink([false,false]).show_viewport(ui, |ui,viewport| {
+                ui.set_width(width*columns.len() as f32);
+                let origin = ui.max_rect().min;
+                for (i,(title,items)) in columns.iter().enumerate() {
+                    let dx = width*i as f32;
+                    if dx+width<=viewport.left() || dx>=viewport.right() { continue; }
+                    let x = origin.x+dx;
+                    text(ui.painter(),x,origin.y+11.,title,15.,colors.ink);
+                    if items.is_empty() {
+                        text(ui.painter(),x,origin.y+42.,"No data",13.,colors.muted);
                     }
-                    for (level, msg) in problems {
-                        ui.horizontal(|ui| {
-                            let dot = ui.allocate_space(vec2(8., 18.)).1.center();
-                            ui.painter().circle_filled(dot, 3.5, COLORS[level]);
-                            ui.label(RichText::new(msg).size(14.).color(COLORS[level]));
-                        });
+                    for (n,(label,value,color)) in items.iter().enumerate() {
+                        let y = origin.y+31.+n as f32*45.;
+                        fit(ui.painter(),x,y+8.,width-12.,label,FontId::proportional(13.),colors.muted);
+                        fit(ui.painter(),x,y+27.,width-12.,value,FontId::monospace(13.),*color);
+                        ui.interact(rect(x,y,width-8.,40.),ui.id().with(("property",i,n)),Sense::hover())
+                            .on_hover_text(format!("{label}\n{value}"));
                     }
-                    if let Err(e) = &p.artwork { ui.colored_label(RED, e.to_string()); }
-                    ui.separator();
-                    Grid::new("check-values").num_columns(2).spacing([14., 8.]).show(ui, |ui| {
-                        let mut row = |label: &str, value: &str| {
-                            ui.label(RichText::new(label).size(14.).color(MUTED));
-                            ui.scope(|ui| {
-                                ui.set_max_width(380.);
-                                ui.add(Label::new(RichText::new(value).size(14.).color(INK)).wrap());
-                            });
-                            ui.end_row();
-                        };
-                        for (label, value, _) in values(report, p, cells, limit) {
-                            row(label, &value);
-                        }
-                    });
-                    let mut heading = false;
-                    for (i, other) in report.pages.iter().enumerate() {
-                        if i == page { continue; }
-                        let issues = notes(report, other, limit);
-                        if issues.is_empty() { continue; }
-                        if !heading {
-                            ui.separator();
-                            ui.label(RichText::new("Other pages").size(16.));
-                            heading = true;
-                        }
-                        let text = issues.iter().map(|(_, v)| *v).collect::<Vec<_>>().join(" · ");
-                        ui.colored_label(COLORS[issues[0].0], format!("Page {}  ·  {text}", i+1));
-                    }
-                });
-            close
-        });
-    !response.inner && !response.should_close()
+                }
+            });
+    });
 }
 
 #[cfg(test)]
@@ -350,7 +323,7 @@ mod tests {
         assert_eq!(page_state(&r, &r.pages[0], 300), 1);
         let (msg, color) = summary(&r, 0, 300);
         assert!(msg.contains("Page 2") && msg.contains("BleedBox"));
-        assert_eq!(color, RED);
+        assert_eq!(color, ERROR);
         let file = File { path: "test.pdf".into(), scan: Some(Ok(r)) };
         assert_eq!(status(&file, 300), ERROR);
     }

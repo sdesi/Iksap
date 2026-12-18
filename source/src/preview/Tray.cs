@@ -12,7 +12,8 @@ static class Tray
 {
     [DllImport("user32")] static extern bool ShowWindowAsync(IntPtr hwnd, int cmd);
     [DllImport("user32")] static extern bool SetForegroundWindow(IntPtr hwnd);
-    [DllImport("user32")] static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32",CharSet=CharSet.Unicode)] static extern IntPtr GetProp(IntPtr hwnd, string key);
+    [DllImport("user32")] static extern bool IsIconic(IntPtr hwnd);
     [DllImport("user32")] static extern IntPtr SendMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32")] static extern bool SetProcessDPIAware();
     [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
@@ -20,6 +21,23 @@ static class Tray
     [STAThread]
     static int Main(string[] args)
     {
+        if (args.Length == 3 && args[0] == "--page") {
+            try {
+                int count;
+                var page = Render.Read(args[2],int.Parse(args[1]),out count);
+                var bitmap = new System.Windows.Media.Imaging.FormatConvertedBitmap(page,
+                    System.Windows.Media.PixelFormats.Pbgra32,null,0);
+                int w = bitmap.PixelWidth, h = bitmap.PixelHeight;
+                var pixels = new byte[checked(w*h*4)];
+                bitmap.CopyPixels(pixels,w*4,0);
+                using (var output = new BinaryWriter(Console.OpenStandardOutput())) {
+                    output.Write(w);
+                    output.Write(h);
+                    output.Write(pixels);
+                }
+                return 0;
+            } catch (Exception) { return 1; }
+        }
         int id, owner, limit;
         long hwnd;
         if (args.Length != 3 || !int.TryParse(args[0], out id) || !long.TryParse(args[1], out hwnd) ||
@@ -34,7 +52,10 @@ static class Tray
             Render.Studio = parent.MainModule.FileName;
             Preview.PpiLimit = limit;
             SetProcessDPIAware();
-            bool exit = false;
+            Action show = delegate {
+                ShowWindowAsync(studio, IsIconic(studio) ? 9 : 5);
+                SetForegroundWindow(studio);
+            };
             try {
                 var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
                 using (var icon = new Forms.NotifyIcon())
@@ -45,53 +66,31 @@ static class Tray
                 using (var stop = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\TrimBoxClose-" + id)) {
                     var handle = SendMessage(studio, 0x7f, (IntPtr)1, IntPtr.Zero); // WM_GETICON
                     icon.Icon = handle == IntPtr.Zero ? SystemIcons.Application : (Icon)Icon.FromHandle(handle).Clone();
-                    icon.Text = "TrimBox Studio";
+                    icon.Text = "Iksap";
                     icon.ContextMenuStrip = menu;
-                    menu.Items.Add("Open Studio", null, delegate { app.Shutdown(); });
-                    var setting = Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"quick-check.off");
-                    var quick = new Forms.ToolStripMenuItem("Quick Preflight") {
-                        CheckOnClick = true, Checked = !File.Exists(setting)
-                    };
-                    check.Enabled = quick.Checked;
-                    quick.CheckedChanged += delegate {
-                        check.Enabled = quick.Checked;
-                        try {
-                            if (quick.Checked) File.Delete(setting);
-                            else File.WriteAllText(setting,"");
-                        } catch (IOException) { }
-                          catch (UnauthorizedAccessException) { }
-                    };
-                    menu.Items.Add(quick);
-                    menu.Items.Add("Exit", null, delegate { exit = true; app.Shutdown(); });
-                    icon.MouseClick += (s,e) => { if (e.Button == Forms.MouseButtons.Left) app.Shutdown(); };
+                    check.Enabled = true;
+                    menu.Items.Add("Open Iksap", null, delegate { show(); });
+                    menu.Items.Add("Exit", null, delegate { app.Shutdown(); });
+                    icon.MouseClick += (s,e) => { if (e.Button == Forms.MouseButtons.Left) show(); };
                     var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
                     timer.Tick += delegate {
-                        if (parent.HasExited || stop.WaitOne(0)) { exit = true; app.Shutdown(); }
-                        else if (restore.WaitOne(0)) app.Shutdown();
-                        else explorer.Refresh();
+                        if (parent.HasExited || stop.WaitOne(0)) { app.Shutdown(); return; }
+                        if (restore.WaitOne(0)) show();
+                        int value = (int)GetProp(studio,"TrimBox.MinPpi");
+                        if (value >= 1 && value <= 2400 && value != Preview.PpiLimit) {
+                            Preview.PpiLimit = value;
+                            check.SetLimit(value);
+                        }
+                        explorer.Refresh();
                     };
                     timer.Start();
                     icon.Visible = true;
-                    ShowWindowAsync(studio, 0);
                     app.Run();
                     timer.Stop();
                     icon.Visible = false;
                 }
                 return 0;
             } catch (Exception) { return 1; }
-            finally {
-                if (!parent.HasExited) {
-                    // Скрытая eframe не обрабатывает запрос закрытия до следующего кадра.
-                    if (exit) {
-                        ShowWindowAsync(studio, 4); // SW_SHOWNOACTIVATE
-                        PostMessage(studio, 0x10, IntPtr.Zero, IntPtr.Zero);
-                    }
-                    else {
-                        ShowWindowAsync(studio, 9);
-                        SetForegroundWindow(studio);
-                    }
-                }
-            }
         }
     }
 }

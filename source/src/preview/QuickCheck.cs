@@ -10,7 +10,7 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Threading;
 
-// Одна сессия трея — один порог PPI. В кеше только текст и цвет, без самих PDF.
+// В кеше только текст и цвет, без самих PDF.
 sealed class QuickCheck : IDisposable
 {
     internal sealed class Item
@@ -92,7 +92,13 @@ sealed class QuickCheck : IDisposable
         }
     }
 
-    readonly int limit;
+    int limit;
+    public void SetLimit(int value)
+    {
+        Clear();
+        cache.Clear();
+        limit = value;
+    }
     readonly DispatcherTimer timer = new DispatcherTimer();
     readonly SelectionHighlight highlight = new SelectionHighlight();
     readonly Dictionary<string,Item> cache = new Dictionary<string,Item>();

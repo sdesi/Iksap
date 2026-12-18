@@ -14,7 +14,7 @@ sealed class Preview : Window
     static Preview active;
     internal static int PpiLimit = 300;
     static readonly SemaphoreSlim slot = new SemaphoreSlim(1,1);
-    static readonly Brush accent = new SolidColorBrush(Color.FromRgb(232, 85, 11));
+    static readonly Brush accent = WindowColors.Accent;
     readonly Explorer.Listing files;
     readonly Image image = new Image { Stretch = Stretch.Uniform };
     readonly Grid surface = new Grid { HorizontalAlignment = HorizontalAlignment.Center,
@@ -31,12 +31,12 @@ sealed class Preview : Window
         VerticalContentAlignment = VerticalAlignment.Center
     };
     readonly TextBlock message = new TextBlock {
-        Background = Brushes.White, Foreground = Brushes.DimGray, Padding = new Thickness(14),
+        Background = WindowColors.Background, Foreground = WindowColors.Secondary, Padding = new Thickness(14),
         TextWrapping = TextWrapping.Wrap, HorizontalAlignment = HorizontalAlignment.Center,
         VerticalAlignment = VerticalAlignment.Center
     };
     readonly StackPanel checks = new StackPanel { Margin = new Thickness(14,8,14,8) };
-    readonly DockPanel sidebar = new DockPanel { Background = Brushes.White };
+    readonly DockPanel sidebar = new DockPanel { Background = WindowColors.Background };
     readonly Grid right = new Grid { Visibility = Visibility.Collapsed };
     readonly PdfChecks report;
     readonly InkMeter meter;
@@ -47,8 +47,8 @@ sealed class Preview : Window
     readonly Button previous, next, minus, fit, plus, related, layers, switchMode;
     readonly TextBlock heading = new TextBlock { FontWeight = FontWeights.SemiBold, Margin = new Thickness(14,14,14,0) };
     readonly TextBlock notice = new TextBlock {
-        Background = new SolidColorBrush(Color.FromRgb(255,239,227)),
-        Foreground = new SolidColorBrush(Color.FromRgb(134,58,14)),
+        Background = WindowColors.Notice,
+        Foreground = WindowColors.Warning,
         TextTrimming = TextTrimming.CharacterEllipsis, Padding = new Thickness(14,5,14,5)
     };
     CancellationTokenSource cancellation = new CancellationTokenSource();
@@ -81,11 +81,12 @@ sealed class Preview : Window
     {
         files = selection;
         WindowStyle = WindowStyle.SingleBorderWindow;
+        Icon = BitmapSource.Create(16, 16, 96, 96, PixelFormats.Bgr32, null, new byte[16*16*4], 16*4);
         ResizeMode = ResizeMode.CanResize;
         ShowInTaskbar = true;
         FontFamily = new FontFamily("IBM Plex Sans, Segoe UI");
         FontSize = 14;
-        Background = new SolidColorBrush(Color.FromRgb(240,242,245));
+        WindowColors.Attach(this);
         var area = Forms.Screen.FromPoint(Forms.Cursor.Position).WorkingArea;
         double scale = SystemParameters.PrimaryScreenWidth / Forms.Screen.PrimaryScreen.Bounds.Width;
         MinWidth = 570;
@@ -97,7 +98,7 @@ sealed class Preview : Window
 
         var root = new DockPanel { Background = Background };
         Content = root;
-        var footer = new Grid { Background = Brushes.White, Height = 48 };
+        var footer = new Grid { Background = WindowColors.Background, Height = 48 };
         meter = new InkMeter(image);
         compact = new Viewbox { Child = meter.Compact, StretchDirection = StretchDirection.DownOnly,
             HorizontalAlignment = HorizontalAlignment.Right };
@@ -121,7 +122,7 @@ sealed class Preview : Window
         plus = Add("+", "Zoom in", () => Scale(1));
         boxes = Add("Boxes", null, delegate {
             showBoxes = !showBoxes;
-            boxes.Foreground = showBoxes ? accent : Brushes.Black;
+            boxes.Foreground = showBoxes ? accent : WindowColors.Text;
             guides.Show(sheet,showBoxes);
         });
         boxes.FontWeight = FontWeights.SemiBold;
@@ -192,7 +193,7 @@ sealed class Preview : Window
     Button Add(string text, string hint, Action action)
     {
         var b = new Button { Content = text, ToolTip = String.IsNullOrEmpty(hint) ? null : hint, Height = 30, MinWidth = 32,
-            Background = Brushes.White, BorderBrush = Brushes.Gainsboro, Padding = new Thickness(8,0,8,0),
+            Foreground = WindowColors.Text, Background = WindowColors.Background, BorderBrush = WindowColors.Rule, Padding = new Thickness(8,0,8,0),
             Margin = new Thickness(3,0,3,0), Focusable = false };
         b.Click += delegate { action(); };
         bar.Children.Add(b);
@@ -244,7 +245,7 @@ sealed class Preview : Window
         image.Source = null;
         meter.Reset();
         checks.Children.Clear();
-        Title = Path.GetFileName(path) + "  ·  TrimBox Studio";
+        Title = Path.GetFileName(path) + "  ·  Iksap";
         bar.Visibility = sidebar.Visibility = Visibility.Collapsed;
         pdfFile = String.Equals(Path.GetExtension(file),".pdf",StringComparison.OrdinalIgnoreCase);
         string ext = Path.GetExtension(file).ToLowerInvariant();
@@ -298,14 +299,14 @@ sealed class Preview : Window
         if (source.IsThumbnail) info += (multiple ? "No layers" : "Thumbnail only") + "  ·  ";
         if (source.IsPdf && source.Layers.Count == 0 && (source.IsAI || path != files.Current))
             info += source.LayersKnown ? "No PDF layers  ·  " : "Layer data unavailable  ·  ";
-        Title = Path.GetFileName(path) + "  ·  " + info + "TrimBox Studio";
+        Title = Path.GetFileName(path) + "  ·  " + info + "Iksap";
         for (int i = 0; i < source.Layers.Count; i++) {
             if (i < checks.Children.Count) {
                 ((CheckBox)checks.Children[i]).IsChecked = bits[i] == '1';
                 continue;
             }
             int index = i;
-            var box = new CheckBox {
+            var box = new CheckBox { Foreground = WindowColors.Text,
                 Content = new TextBlock { Text = source.Layers[i], TextWrapping = TextWrapping.Wrap },
                 Margin = new Thickness(0,6,0,6), IsChecked = bits[i] == '1'
             };

@@ -4,27 +4,153 @@ mod preview_pdf;
 mod review;
 mod theme;
 mod tray;
+mod viewer;
 
 use batch::{Batch, mm};
 use eframe::egui::*;
 use review::status;
 use theme::*;
 
-const SIDE: f32 = 210.;
-const FILTERS: [&str; 4] = ["All files", "Passed", "Warnings", "Errors"];
-const COLORS: [Color32; 4] = [INK, GREEN, ORANGE, RED];
-const GROUP_TINTS: [Color32; 2] =
-    [Color32::from_rgb(240, 246, 252), Color32::from_rgb(246, 243, 251)];
+use std::{collections::HashSet, path::PathBuf};
 
 struct TableRow {
+    group: bool,
+    values: [String; 4],
     file: usize,
     page: usize,
     state: usize,
-    page_state: usize,
     cells: [String; 6],
     top: f32,
     height: f32,
     tint: Option<Color32>,
+}
+
+fn process_colors<'a>(pages: impl Iterator<Item = &'a trimbox::Page>) -> String {
+    let (mut rgb, mut cmyk) = (false, false);
+    for art in pages.filter_map(|page| page.artwork.as_ref().ok()) {
+        rgb |= art.checks.colors.contains("RGB");
+        cmyk |= art.checks.colors.contains("CMYK");
+    }
+    match (rgb, cmyk) {
+        (true, true) => "RGB/CMYK (np)",
+        (true, false) => "RGB (np)",
+        (false, true) => "CMYK (np)",
+        _ => "",
+    }
+    .into()
+}
+
+// Use the precision of the mm readout to ignore PDF coordinate rounding.
+// Pixel sizes are estimates at one pixel per PDF point, independent of Min. PPI.
+fn page_dimensions(size: [f64; 2]) -> ([String; 2], &'static str) {
+    if size.iter().all(|n| (n * 100.).round() % 10. == 0.) {
+        (size.map(mm), "mm")
+    } else {
+        (
+            size.map(|n| format!("{:.0}", (n * 72. / 25.4).round())),
+            "px",
+        )
+    }
+}
+
+#[test]
+fn page_units_ignore_rounding_and_change_both_axes_together() {
+    assert_eq!(page_dimensions([210.00001, 210.5]).1, "mm");
+    assert_eq!(page_dimensions([210.555, 297.]).1, "px");
+    assert_eq!(page_dimensions([210.5, 297.01]).1, "px");
+    let (dimensions, unit) = page_dimensions([1920., 1080.].map(|n| n * 25.4 / 72.));
+    assert_eq!(dimensions, ["1920", "1080"]);
+    assert_eq!(unit, "px");
+}
+
+fn display_values(page: &trimbox::Page, cells: &[String; 6]) -> [String; 4] {
+    let ([w, h], unit) = page_dimensions(page.size_mm);
+    let size = if page.size_source == "TrimBox" || unit == "px" {
+        format!("{w}×{h} {unit}")
+    } else {
+        String::new()
+    };
+    let profile = cells[3].trim_end_matches(" (Custom)");
+    let profile = if profile.starts_with("No embedded ICC")
+        || profile.starts_with("Unrecognized ICC")
+        || matches!(profile, "Not specified" | "Unknown" | "—" | "")
+    {
+        process_colors(std::iter::once(page))
+    } else {
+        profile.to_owned()
+    };
+    let ppi = if page.artwork.as_ref().is_ok_and(|a| a.ppi.is_some()) {
+        cells[4].clone()
+    } else {
+        String::new()
+    };
+    let live = match cells[5].as_str() {
+        "Yes" => "Text",
+        "No" => "No text",
+        _ => "",
+    };
+    [size, profile, ppi, live.into()]
+}
+
+fn column_edges(p: &Painter, rows: &[TableRow], batch: &Batch, x: f32, right: f32) -> [f32; 6] {
+    let mut widths = [50_f32, 68., 44., 52.];
+    let mut profile_min = 68_f32;
+    let mut name_width = 132_f32;
+    for row in rows {
+        if row.group || row.tint.is_none() {
+            let name = batch.files[row.file].name();
+            let inset = if row.group { 47. } else { 30. };
+            let size = p
+                .layout_no_wrap(name, FontId::proportional(14.), Color32::WHITE)
+                .size();
+            name_width = name_width.max(inset + size.x + 12.);
+        }
+        for (k, value) in row.values.iter().enumerate() {
+            if value.is_empty() {
+                continue;
+            }
+            let width = if k == 1 {
+                let fallback = value.ends_with("(np)");
+                let size = if fallback { 12. } else { 14. };
+                let width = p
+                    .layout_no_wrap(value.clone(), FontId::proportional(size), Color32::WHITE)
+                    .size()
+                    .x;
+                if fallback {
+                    profile_min = profile_min.max(width + 17.);
+                }
+                width
+            } else {
+                value.chars().count() as f32 * 8.
+            };
+            widths[k] = widths[k].max(width + 17.);
+        }
+    }
+    let available = right - x;
+    widths[1] = widths[1].min((available * 0.21).max(profile_min));
+    // Keep room for the disclosure arrow and the filename on narrow windows.
+    let mut excess = widths.iter().sum::<f32>() + 103. - available;
+    for (k, min) in [(1, profile_min), (0, 112.), (2, 70.)] {
+        let shrink = excess.max(0.).min((widths[k] - min).max(0.));
+        widths[k] -= shrink;
+        excess -= shrink;
+    }
+    let spare = (available - name_width - widths.iter().sum::<f32>()).max(0.);
+    let gap = (spare / (1 + widths.iter().filter(|w| **w > 0.).count()) as f32).min(24.);
+    let mut edges = [x; 6];
+    edges[1] = x + (available - widths.iter().sum::<f32>()).min(name_width + gap);
+    for k in 0..4 {
+        edges[k + 2] = edges[k + 1] + widths[k] + if widths[k] > 0. { gap } else { 0. };
+    }
+    edges
+}
+
+fn dot_color(colors: &Palette, state: usize) -> Color32 {
+    match state {
+        0 => colors.muted,
+        2 => Color32::from_rgb(227, 177, 24),
+        _ => colors.status[state],
+    }
 }
 
 fn main() -> eframe::Result {
@@ -35,9 +161,13 @@ fn main() -> eframe::Result {
         let Some(limit) = args.next().and_then(|v| v.to_str()?.parse::<u32>().ok()) else {
             std::process::exit(2)
         };
-        let Some(path) = args.next().map(std::path::PathBuf::from) else { std::process::exit(2) };
+        let Some(path) = args.next().map(std::path::PathBuf::from) else {
+            std::process::exit(2)
+        };
         if !(1..=2400).contains(&limit)
-            || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+            || !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
         {
             std::process::exit(2)
         }
@@ -49,19 +179,27 @@ fn main() -> eframe::Result {
                 std::process::exit(1);
             }
         } else {
-            println!("{}\n{}", status(&file, limit), review::quick_note(&file, limit));
+            println!(
+                "{}\n{}",
+                status(&file, limit),
+                review::quick_note(&file, limit)
+            );
         }
         return Ok(());
     }
     if command.as_deref() == Some(std::ffi::OsStr::new("--preview-pdf")) {
-        let (Some(mode), Some(file)) = (args.next(), args.next()) else { std::process::exit(2) };
+        let (Some(mode), Some(file)) = (args.next(), args.next()) else {
+            std::process::exit(2)
+        };
         if preview_pdf::run(std::path::Path::new(&file), &mode.to_string_lossy()).is_err() {
             std::process::exit(1);
         }
         return Ok(());
     }
     if command.is_some_and(|s| s == "--preview-svg") {
-        let Some(path) = args.next() else { std::process::exit(2) };
+        let Some(path) = args.next() else {
+            std::process::exit(2)
+        };
         if tray::render_svg(std::path::Path::new(&path)).is_err() {
             std::process::exit(1);
         }
@@ -77,7 +215,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "TrimBox Studio",
+        "Iksap",
         options,
         Box::new(|cc| {
             setup(&cc.egui_ctx);
@@ -88,11 +226,14 @@ fn main() -> eframe::Result {
             }
             Ok(Box::new(Studio {
                 batch,
-                filter: 0,
-                query: String::new(),
+                viewer: viewer::Viewer::default(),
+                window_theme: WindowTheme::default(),
+
                 page: 0,
                 threshold: 300,
-                details: false,
+                filter: 0,
+                expanded: HashSet::new(),
+
                 tray: tray::Tray::new(cc),
             }))
         }),
@@ -101,126 +242,125 @@ fn main() -> eframe::Result {
 
 struct Studio {
     batch: Batch,
-    filter: usize,
-    query: String,
+    viewer: viewer::Viewer,
+    window_theme: WindowTheme,
+
     page: usize,
     threshold: u32,
-    details: bool,
+    filter: usize,
+    expanded: HashSet<PathBuf>,
+
     tray: tray::Tray,
 }
 
 impl eframe::App for Studio {
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        let bg = self.window_theme.sync(ctx, frame);
+        let colors = palette(ctx.theme() == Theme::Dark);
         let old = self.batch.files.len();
-        self.tray.update(&mut self.batch.message);
+        self.tray.update(ctx, &mut self.batch.message);
         self.batch.update(ctx);
-        CentralPanel::default().frame(Frame::NONE.fill(WHITE)).show(ctx, |ui| {
-            let (w, h) = (ui.available_width(), ui.available_height());
-            self.sidebar(ui, h);
-            if self.batch.files.len() > old {
-                self.details = false;
-                self.filter = 0;
-                self.query.clear();
-                self.page = 0;
-            }
-            self.toolbar(ui, w);
-            if self.batch.files.is_empty() {
-                self.empty(ui, w, h);
-            } else {
-                self.results(ui, w, h);
-            }
-            if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
-                let p = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("drop")));
-                let r = ctx.screen_rect().shrink(10.);
-                p.rect_filled(r, 10, Color32::from_rgba_unmultiplied(255, 249, 244, 245));
-                border(&p, r, 10, ORANGE);
-                p.text(
-                    r.center(),
-                    Align2::CENTER_CENTER,
-                    "Drop PDFs or folders",
-                    FontId::proportional(24.),
-                    INK,
-                );
-            }
-        });
+        CentralPanel::default()
+            .frame(Frame::NONE.fill(bg))
+            .show(ctx, |ui| {
+                let (w, h) = (ui.available_width(), ui.available_height());
+
+                if self.batch.files.len() > old {
+                    self.viewer.clear();
+
+                    self.page = 0;
+                }
+                self.footer(ui, w, h);
+                if self.batch.files.is_empty() {
+                    self.viewer.clear();
+                    self.empty(ui, w, h);
+                } else {
+                    self.results(ui, w, h);
+                }
+                if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+                    let p = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("drop")));
+                    let r = ctx.screen_rect().shrink(10.);
+                    p.rect_filled(r, 10, bg.gamma_multiply(0.96));
+                    border(&p, r, 10, colors.orange);
+                    p.text(
+                        r.center(),
+                        Align2::CENTER_CENTER,
+                        "Drop PDFs or folders",
+                        FontId::proportional(24.),
+                        colors.ink,
+                    );
+                }
+            });
     }
 }
+fn flat_action(ui: &mut Ui, r: Rect, id: &str, label: &str, hint: &str) -> bool {
+    let colors = palette(ui.visuals().dark_mode);
+    let resp = ui
+        .interact(r, ui.id().with(("flat", id)), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let color = if resp.hovered() || resp.has_focus() {
+        colors.orange
+    } else {
+        colors.ink
+    };
+    let center = r.center();
+    if label.is_empty() {
+        icon(ui.painter(), center, id, color);
+    } else {
+        icon(ui.painter(), pos2(r.left() + 14., center.y), id, color);
+        text(ui.painter(), r.left() + 30., center.y, label, 14., color);
+    }
+    let clicked = resp.clicked();
+    if !hint.is_empty() {
+        resp.on_hover_text(hint);
+    }
+    clicked
+}
+
 impl Studio {
-    fn sidebar(&mut self, ui: &mut Ui, h: f32) {
+    fn footer(&mut self, ui: &mut Ui, w: f32, h: f32) {
+        let colors = palette(ui.visuals().dark_mode);
         let p = ui.painter().clone();
         let b = &mut self.batch;
-        p.rect_filled(rect(0., 0., SIDE, h), 0, GREY);
-        line(&p, pos2(SIDE, 0.), pos2(SIDE, h), LINE);
-        p.rect_filled(rect(18., 16., 26., 26.), 6, INK);
-        for (x, y) in [(25., 23.), (37., 35.)] {
-            line(&p, pos2(x - 5., y), pos2(x + 5., y), WHITE);
-            line(&p, pos2(x, y - 5.), pos2(x, y + 5.), WHITE);
-        }
-        p.circle_filled(pos2(31., 29.), 2.3, ORANGE);
-        text(&p, 54., 28., "TrimBox", 21., INK);
-        mono(&p, 141., 30., "STUDIO", 12., MUTED);
-        if action(
-            ui,
-            rect(14., 77., SIDE - 28., 37.),
-            "add",
-            "Add PDFs",
-            "Ctrl+O",
-            true,
-        ) {
-            b.pick();
-        }
-        if action(
-            ui,
-            rect(14., 121., SIDE - 28., 35.),
-            "folder",
-            "Open folder",
-            "",
-            true,
-        ) {
-            b.folder();
-            ui.ctx().request_repaint();
-        }
-        mono(&p, 20., 195., "FILTERS", 12., MUTED);
-        let mut counts = [b.files.len(), 0, 0, 0];
-        for f in &b.files {
-            let n = status(f, self.threshold);
-            if n != 0 {
-                counts[n] += 1;
+        let split = (w * 0.47).max(475.);
+        let center = split * 0.5 - 42.;
+        if b.files.is_empty() {
+            self.filter = 0;
+        } else {
+            for (index, (state, hint)) in [
+                (1, "Passed"),
+                (3, "Errors"),
+                (2, "Warnings"),
+                (0, "All files"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let pos = pos2(center + 85. + index as f32 * 22., h - 44.);
+                let response = ui
+                    .interact(
+                        Rect::from_center_size(pos, vec2(22., 32.)),
+                        ui.id().with(("filter", state)),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(hint);
+                if response.clicked() {
+                    self.filter = state;
+                    ui.ctx().request_repaint();
+                }
+                let color = dot_color(&colors, state);
+                p.circle_filled(pos, 5., color);
+                if self.filter == state || response.hovered() {
+                    p.circle_stroke(pos, 8., (1.3, color));
+                }
             }
         }
-        for i in 0..4 {
-            let y = 229. + i as f32 * 37.;
-            let r = rect(12., y - 17., SIDE - 24., 34.);
-            let resp = ui
-                .interact(r, Id::new(("filter", i)), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            if resp.clicked() {
-                self.filter = i;
-                self.query.clear();
-            }
-            if i == self.filter || resp.hovered() || resp.has_focus() {
-                p.rect_filled(r, 5, Color32::from_gray(if i == self.filter { 232 } else { 238 }));
-            }
-            if i == 0 {
-                icon(&p, pos2(30., y), "all", INK);
-            } else {
-                p.circle_filled(pos2(30., y), 3.7, COLORS[i]);
-            }
-            text(&p, 48., y, FILTERS[i], 14., INK);
-            p.text(
-                pos2(SIDE - 24., y),
-                Align2::RIGHT_CENTER,
-                counts[i].to_string(),
-                FontId::monospace(13.),
-                MUTED,
-            );
-        }
-        line(&p, pos2(18., 373.), pos2(SIDE - 18., 373.), LINE);
-        mono(&p, 20., 401., "PREFLIGHT", 12., MUTED);
-        text(&p, 20., 437., "Min. PPI", 14., INK);
-        let r = rect(122., 421., 68., 32.);
-        p.rect_filled(r, 5, WHITE);
-        border(&p, r, 5, LINE);
+        text(&p, center - 68., h - 44., "Min. PPI", 14., colors.ink);
+        let r = rect(center + 3., h - 60., 65., 32.);
+        let previous = self.threshold;
+        p.rect_filled(r, 5, colors.grey);
+        border(&p, r, 5, colors.line);
         ui.put(
             r.shrink(2.),
             DragValue::new(&mut self.threshold)
@@ -228,59 +368,50 @@ impl Studio {
                 .speed(1.)
                 .update_while_editing(false),
         );
-        if action(
-            ui,
-            rect(14., h - 101., SIDE - 28., 34.),
-            "tray",
-            "Minimize to tray",
-            "",
-            !self.tray.running(),
-        ) {
-            self.tray.start(ui.ctx(), self.threshold);
+        if previous != self.threshold {
+            self.tray.set_limit(self.threshold);
         }
-        if action(
-            ui,
-            rect(14., h - 57., SIDE - 28., 34.),
-            "bin",
-            "Clear list",
-            "",
-            !b.files.is_empty() || b.searching(),
-        ) {
-            b.clear();
-            self.filter = 0;
-            self.query.clear();
+        if !b.files.is_empty() || b.searching() {
+            if flat_action(
+                ui,
+                rect(split - 115., h - 61., 100., 34.),
+                "bin",
+                "Clear list",
+                "",
+            ) {
+                b.clear();
+                self.expanded.clear();
+                self.filter = 0;
+                self.viewer.clear();
+                self.page = 0;
+            } else if !b.files.is_empty()
+                && (self.filter == 0 || status(&b.files[b.selected], self.threshold) == self.filter)
+                && flat_action(
+                    ui,
+                    rect(29., h - 61., 94., 34.),
+                    "close",
+                    "Remove",
+                    "Remove selected file",
+                )
+            {
+                self.expanded.remove(&b.files[b.selected].path);
+                b.remove();
+                self.page = 0;
+                self.viewer.clear();
+            }
         }
-    }
-
-    fn toolbar(&mut self, ui: &mut Ui, w: f32) {
-        let x = SIDE + 24.;
-        let p = ui.painter().clone();
-        line(&p, pos2(0., 58.), pos2(w, 58.), LINE);
-        mono(&p, x, 29., "Preflight", 13., MUTED);
-        icon(&p, pos2(x + 83., 29.), "right", MUTED);
-        mono(&p, x + 105., 29., FILTERS[self.filter], 13., INK);
-        let b = &mut self.batch;
-        let ready = !b.searching() && !b.files.is_empty() && b.done() == b.files.len();
-        if action(
-            ui,
-            rect(w - 296., 13., 118., 32.),
-            "refresh",
-            "Refresh",
-            "",
-            ready,
-        ) {
-            b.refresh();
-            self.page = 0;
-        }
-        if action(
-            ui,
-            rect(w - 170., 13., 146., 32.),
-            "copy",
-            "Copy table",
-            "",
-            ready,
-        ) {
-            b.copy(ui.ctx());
+        if !b.searching()
+            && !b.files.is_empty()
+            && b.done() == b.files.len()
+            && !ui.ctx().wants_keyboard_input()
+        {
+            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5)) {
+                b.refresh();
+                self.viewer.clear();
+                self.page = 0;
+            } else if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::C)) {
+                b.copy(ui.ctx());
+            }
         }
         let message = if b.exporting() {
             "Saving PDF…"
@@ -289,165 +420,237 @@ impl Studio {
         } else {
             &b.message
         };
-        let info = rect(x + 240., 13., w - 310. - x - 240., 32.);
-        fit(&p, info.left(), 29., info.width(), message, FontId::proportional(13.), MUTED);
+        let info = rect(32., h - 94., split - 56., 24.);
+        fit(
+            &p,
+            info.left(),
+            info.center().y,
+            info.width(),
+            message,
+            FontId::proportional(13.),
+            colors.muted,
+        );
         if !message.is_empty() {
-            ui.interact(info, Id::new("message"), Sense::hover()).on_hover_text(message);
+            ui.interact(info, Id::new("message"), Sense::hover())
+                .on_hover_text(message);
         }
     }
 
     fn empty(&mut self, ui: &mut Ui, w: f32, h: f32) {
+        let colors = palette(ui.visuals().dark_mode);
         let p = ui.painter().clone();
-        let r = rect(SIDE + 26., 86., w - SIDE - 52., h - 115.);
-        let (x, y) = (r.center().x, r.center().y);
-        border(&p, r, 12, LINE);
-        for i in -3..=3 {
-            let a = pos2(x + i as f32 * 12., y - 84.);
-            p.line_segment([a + vec2(-10., 10.), a + vec2(10., -10.)], (1., LINE));
-        }
-        paper(&p, rect(x - 34., y - 132., 68., 84.));
-        p.text(pos2(x, y - 10.), Align2::CENTER_CENTER, "No PDFs", FontId::proportional(23.), INK);
-        if action(
-            ui,
-            rect(x - 91., 25. + y, 182., 38.),
-            "add",
-            "Choose files",
-            "Ctrl+O",
-            true,
-        ) {
-            self.batch.pick();
+        let split = (w * 0.47).max(475.);
+        let r = rect(18., 18., split - 28., h - 36.);
+        let blank = rect(split + 10., 18., w - split - 28., h - 36.);
+
+        border(&p, blank, 9, colors.line);
+        p.text(
+            blank.center(),
+            Align2::CENTER_CENTER,
+            "Preview",
+            FontId::proportional(17.),
+            colors.muted,
+        );
+        border(&p, r, 7, colors.line);
+        Self::import_buttons(&mut self.batch, ui, r.center() - vec2(0., 25.), true);
+    }
+
+    fn import_buttons(batch: &mut Batch, ui: &mut Ui, center: Pos2, large: bool) {
+        let colors = palette(ui.visuals().dark_mode);
+        for (dir, id, label) in [(-1., "add", "Add PDFs"), (1., "folder", "Open folder")] {
+            let clicked = if large {
+                let pos = center + vec2(dir * 76., 0.);
+                let r = Rect::from_center_size(pos, vec2(136., 94.));
+                let response = ui
+                    .interact(r, ui.id().with(id), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                let color = if response.hovered() || response.has_focus() {
+                    colors.orange
+                } else {
+                    colors.ink
+                };
+                scaled_icon(ui.painter(), pos - vec2(0., 15.), id, color, 2.);
+                ui.painter().text(
+                    pos + vec2(0., 24.),
+                    Align2::CENTER_CENTER,
+                    label,
+                    FontId::proportional(16.),
+                    color,
+                );
+                response.clicked()
+            } else {
+                let pos = center + vec2(dir * 21., 0.);
+                flat_action(
+                    ui,
+                    Rect::from_center_size(pos, Vec2::splat(38.)),
+                    id,
+                    "",
+                    label,
+                )
+            };
+            if clicked {
+                if id == "add" {
+                    batch.pick();
+                } else {
+                    batch.folder();
+                }
+                ui.ctx().request_repaint();
+            }
         }
     }
+
     fn results(&mut self, ui: &mut Ui, w: f32, h: f32) {
+        let colors = palette(ui.visuals().dark_mode);
         let p = ui.painter().clone();
-        let x = SIDE + 24.;
-        let right = w - 24.;
+        let x = 18.;
+        let split = (w * 0.47).max(475.);
+        let right = split - 10.;
         let b = &mut self.batch;
-        text(&p, x, 102., "Artwork", 26., INK);
-        mono(
-            &p,
-            x + 120.,
-            104.,
-            &format!("{} / {} checked", b.done(), b.files.len()),
-            13.,
-            MUTED,
-        );
-        let segments = b.files.len().min(24);
-        for n in 0..segments {
-            let ready = (n + 1) * b.files.len() <= b.done() * segments;
-            p.rect_filled(
-                rect(x + 278. + n as f32 * 6., 96., 4., 15.),
-                0,
-                if ready { INK } else { LINE },
-            );
-        }
-        let search = rect(right - 232., 85., 232., 34.);
-        border(&p, search, 6, LINE);
-        icon(&p, pos2(right - 213., 102.), "search", MUTED);
-        let input = TextEdit::singleline(&mut self.query)
-            .id_source("search")
-            .hint_text("Search files")
-            .font(FontId::monospace(13.))
-            .frame(false);
-        if ui.put(rect(right - 196., 91., 165., 23.), input).has_focus() {
-            border(&p, search, 6, ORANGE);
-        }
-        if !self.query.is_empty() {
-            let c = pos2(right - 16., 102.);
-            icon(&p, c, "close", MUTED);
-            if ui
-                .interact(
-                    Rect::from_center_size(c, Vec2::splat(22.)),
-                    Id::new("clearQuery"),
-                    Sense::click(),
-                )
-                .clicked()
-            {
-                self.query.clear();
-            }
-        }
-        let query = self.query.to_lowercase();
         let mut rows = Vec::new();
         let mut total_height = 0.;
-        let mut tints = GROUP_TINTS.into_iter().cycle();
+        let mut tints = colors.groups.into_iter().cycle();
         for (i, f) in b.files.iter().enumerate() {
-            let name = f.name();
             let state = status(f, self.threshold);
-            if (self.filter == 0 || self.filter == state) && name.to_lowercase().contains(&query) {
-                let pages = f.rows();
-                let (height, tint) =
-                    if pages.len() > 1 { (36., tints.next()) } else { (46., None) };
-                for (j, cells) in pages.into_iter().enumerate() {
-                    let page_state = match &f.scan {
-                        Some(Ok(r)) => review::page_state(r, &r.pages[j], self.threshold),
-                        _ => state,
-                    };
-                    rows.push(TableRow {
-                        file: i,
-                        page: j,
-                        state,
-                        page_state,
-                        cells,
-                        top: total_height,
-                        height,
-                        tint,
-                    });
-                    total_height += height;
+            if self.filter != 0 && state != self.filter {
+                continue;
+            }
+            let pages = f.rows();
+            let report = f.scan.as_ref().and_then(|r| r.as_ref().ok());
+            let multi = pages.len() > 1;
+            let tint = if multi { tints.next() } else { None };
+            let values: Vec<_> = pages
+                .iter()
+                .enumerate()
+                .map(|(j, cells)| {
+                    report
+                        .map(|r| display_values(&r.pages[j], cells))
+                        .unwrap_or_default()
+                })
+                .collect();
+            if multi {
+                let mut common = values[0].clone();
+                for page in &values[1..] {
+                    for (field, value) in common.iter_mut().zip(page) {
+                        if field != value {
+                            field.clear();
+                        }
+                    }
+                }
+                if let Some(report) = report.filter(|r| review::missing_profile(r)) {
+                    common[1] = process_colors(report.pages.iter());
+                }
+                rows.push(TableRow {
+                    file: i,
+                    page: 0,
+                    group: true,
+                    state,
+                    cells: pages[0].clone(),
+                    values: common,
+                    top: total_height,
+                    height: 46.,
+                    tint,
+                });
+                total_height += 46.;
+                if !self.expanded.contains(&f.path) {
+                    continue;
                 }
             }
-        }
-        if rows.is_empty() {
-            let msg = if b.done() < b.files.len() {
-                "Checking…"
-            } else {
-                "No matching files"
-            };
-            text(&p, x, 181., msg, 17., MUTED);
-            if ui.put(rect(x, 207., 165., 33.), Button::new("Reset filters")).clicked()
-            {
-                self.filter = 0;
-                self.query.clear();
+            let height = if multi { 36. } else { 46. };
+            for (j, (cells, values)) in pages.into_iter().zip(values).enumerate() {
+                let state = if multi {
+                    let r = report.unwrap();
+                    review::page_state(r, &r.pages[j], self.threshold)
+                } else {
+                    state
+                };
+                rows.push(TableRow {
+                    file: i,
+                    page: j,
+                    group: false,
+                    state,
+                    cells,
+                    values,
+                    top: total_height,
+                    height,
+                    tint,
+                });
+                total_height += height;
             }
-            return;
         }
-        if !rows.iter().any(|r| (r.file, r.page) == (b.selected, self.page)) {
-            b.selected = rows[0].file;
-            self.page = rows[0].page;
+        if let Some(first) = rows.first() {
+            if !rows
+                .iter()
+                .any(|r| (r.file, r.page) == (b.selected, self.page))
+            {
+                b.selected = first.file;
+                self.page = 0;
+            }
         }
         let width = right - x;
-        let y = h - 210.;
-        let top = rect(x, 143., width, 36.);
-        p.rect_filled(top, CornerRadius { nw: 7, ne: 7, ..Default::default() }, GREY);
-        let widths = [0.334, 0.188, 0.23, 0.116, 0.132];
-        let mut xs = [x; 6];
-        for i in 0..5 {
-            xs[i + 1] = xs[i] + width * widths[i];
+        let y = if b.message.is_empty() && !b.searching() && !b.exporting() {
+            h - 70.
+        } else {
+            h - 96.
+        };
+        let xs = column_edges(&p, &rows, b, x, right);
+        if rows.is_empty() {
+            p.text(
+                pos2(x + width * 0.5, (y + 24.) * 0.5),
+                Align2::CENTER_CENTER,
+                "No matching files",
+                FontId::proportional(15.),
+                colors.muted,
+            );
         }
-        for (i, t) in ["FILE", "TRIM, MM", "PROFILE", "PPI", "LIVE TEXT"].iter().enumerate()
+        for (i, title) in ["FILE", "SIZE", "PROFILE", "PPI", "TEXT"]
+            .iter()
+            .enumerate()
         {
-            mono(&p, xs[i] + 10., 161., t, 12., MUTED);
+            let left = xs[i] + if i == 0 { 30. } else { 10. };
+            p.text(
+                pos2(left, 38.),
+                Align2::LEFT_CENTER,
+                title,
+                FontId::monospace(12.),
+                colors.muted,
+            );
         }
-        let area = rect(x, 179., width, y - 179.);
+        let area = rect(x, 56., width, y - 56.);
+        let file_count = b.files.len();
         ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
             ui.set_clip_rect(area);
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             ScrollArea::vertical()
-                .id_salt(("list", self.filter, &query))
+                .id_salt(("list", self.filter))
                 .auto_shrink([false, false])
                 .show_viewport(ui, |ui, viewport| {
-                    ui.set_height(total_height);
+                    ui.set_height(total_height + 50.);
                     let origin = ui.max_rect().top();
                     // У файлов разная высота строк. Рисуем только видимые, включая неполные.
                     let first = rows.partition_point(|r| r.top + r.height <= viewport.top());
-                    for entry in rows[first..].iter().take_while(|r| r.top < viewport.bottom()) {
+                    for entry in rows[first..]
+                        .iter()
+                        .take_while(|r| r.top < viewport.bottom())
+                    {
                         let (i, j, state) = (entry.file, entry.page, entry.state);
                         let cells = &entry.cells;
                         let file = &b.files[i];
                         let r = rect(x, origin + entry.top, width, entry.height);
-                        let resp = ui.interact(r, ui.id().with((i, j)), Sense::click());
+                        let resp =
+                            ui.interact(r, ui.id().with((i, j, entry.group)), Sense::click());
+                        let expanded = self.expanded.contains(&file.path);
+                        let child = entry.tint.is_some() && !entry.group;
                         // egui определяет двойной щелчок по времени даже на разных строках.
                         if resp.double_clicked() && (b.selected, self.page) == (i, j) {
                             b.message = batch::open_pdf(&file.path).err().unwrap_or_default();
+                            ui.ctx().request_repaint();
+                        }
+                        if resp.clicked() && !resp.double_clicked() && entry.group {
+                            if expanded {
+                                self.expanded.remove(&file.path);
+                            } else {
+                                self.expanded.insert(file.path.clone());
+                            }
                             ui.ctx().request_repaint();
                         }
                         if resp.clicked() {
@@ -456,92 +659,96 @@ impl Studio {
                         }
                         let row = ui.painter();
                         let mid = r.center().y;
-                        let chosen = (b.selected, self.page) == (i, j);
+                        let chosen =
+                            (b.selected, self.page) == (i, j) && !(entry.group && expanded);
                         let hot = resp.hovered() || resp.has_focus();
                         if let Some(tint) = entry.tint {
                             row.rect_filled(r, 0, tint);
                             if chosen || hot {
-                                let shade = Color32::from_black_alpha(if chosen { 12 } else { 6 });
+                                let shade =
+                                    colors
+                                        .shade
+                                        .linear_multiply(if chosen { 0.07 } else { 0.035 });
                                 row.rect_filled(r, 0, shade);
                             }
                         } else if chosen {
-                            row.rect_filled(r, 0, Color32::from_rgb(255, 247, 240));
+                            row.rect_filled(r, 0, colors.selected);
                         } else if hot {
-                            row.rect_filled(r, 0, GREY);
+                            row.rect_filled(r, 0, colors.grey);
                         }
-                        if j == 0 {
-                            line(row, r.left_top(), r.right_top(), LINE);
+                        if entry.top == 0. {
+                            // The first row has no separator above it.
+                        } else if !child {
+                            line(row, r.left_top(), r.right_top(), colors.line);
                         } else {
-                            let faint = Color32::from_black_alpha(15);
+                            let faint = colors.shade.linear_multiply(0.06);
                             line(row, pos2(x + 30., r.top()), r.right_top(), faint);
                         }
                         if chosen {
-                            row.rect_filled(rect(x, r.top(), 3., r.height()), 0, ORANGE);
+                            row.rect_filled(rect(x, r.top(), 3., r.height()), 0, colors.orange);
                         }
+                        let offset = if child { 22. } else { 0. };
                         row.circle_filled(
-                            pos2(x + 16., mid),
+                            pos2(x + 16. + offset, mid),
                             3.7,
-                            if state == 0 { MUTED } else { COLORS[state] },
+                            dot_color(&colors, state),
                         );
-                        let name_end = match &file.scan {
-                            Some(Ok(report)) if report.pages.len() > 1 => {
-                                let count = report.pages.len();
-                                let badge_width = 22. + 14. * count.to_string().len() as f32;
-                                let badge = rect(xs[1] - badge_width, mid - 10., badge_width, 20.);
-                                row.rect_filled(badge, 4, if chosen { PEACH } else { WHITE });
-                                row.text(
-                                    badge.center(),
-                                    Align2::CENTER_CENTER,
-                                    format!("{}/{}", j + 1, count),
-                                    FontId::monospace(12.),
-                                    COLORS[entry.page_state],
-                                );
-                                badge.left() - 8.
-                            }
-                            _ => xs[1] - 1.,
+                        let mut name_x = x + 30. + offset;
+                        if entry.group {
+                            let center = pos2(name_x + 5., mid);
+                            let points = if expanded {
+                                [vec2(-4., -2.), vec2(0., 2.), vec2(4., -2.)]
+                            } else {
+                                [vec2(-2., -4.), vec2(2., 0.), vec2(-2., 4.)]
+                            };
+                            row.add(Shape::line(
+                                points.map(|v| center + v).to_vec(),
+                                Stroke::new(1.5_f32, colors.ink),
+                            ));
+                            name_x += 17.;
+                        }
+                        let name = if child {
+                            format!("Page {}", j + 1)
+                        } else {
+                            file.name()
                         };
                         fit(
                             row,
-                            x + 30.,
+                            name_x,
                             mid,
-                            name_end - x - 30.,
-                            &file.name(),
+                            xs[1] - name_x - 2.,
+                            &name,
                             FontId::proportional(14.),
-                            INK,
+                            colors.ink,
                         );
                         if let Some(Ok(report)) = &file.scan {
                             let page = &report.pages[j];
-                            let [w, h] = page.size_mm;
-                            let size = if page.size_source == "TrimBox" {
-                                format!("{}×{}", mm(w), mm(h))
-                            } else {
-                                "—".into()
-                            };
-                            let profile = cells[3].trim_end_matches(" (Custom)");
-                            let ppi =
-                                if cells[4] == "No images" { "—" } else { &cells[4] };
                             let low = page.artwork.as_ref().is_ok_and(|a| {
-                                a.ppi.is_some_and(|(lo, _)| lo.round() < self.threshold as f64)
+                                a.ppi
+                                    .is_some_and(|(lo, _)| lo.round() < self.threshold as f64)
                             });
-                            for (k, value) in
-                                [size.as_str(), profile, ppi, &cells[5]].iter().enumerate()
-                            {
+                            for (k, value) in entry.values.iter().enumerate() {
+                                if value.is_empty() {
+                                    continue;
+                                }
                                 let l = xs[k + 1] + 10.;
                                 let color = if (k == 0 && page.size_source != "TrimBox")
                                     || (k == 1 && review::missing_profile(report))
                                     || (k == 2 && low)
                                     || (k == 3 && cells[5] == "Yes")
                                 {
-                                    ORANGE
+                                    colors.orange
                                 } else {
-                                    INK
+                                    colors.ink
                                 };
-                                let font = if k == 1 {
+                                let font = if k == 1 && value.ends_with("(np)") {
+                                    FontId::proportional(12.)
+                                } else if k == 1 {
                                     FontId::proportional(14.)
                                 } else {
                                     FontId::monospace(13.)
                                 };
-                                if color == ORANGE {
+                                if color == colors.orange {
                                     row.rect_filled(
                                         rect(
                                             l - 4.,
@@ -551,7 +758,7 @@ impl Studio {
                                             22.,
                                         ),
                                         4,
-                                        PEACH,
+                                        colors.peach,
                                     );
                                 }
                                 fit(row, l, mid, xs[k + 2] - l - 2., value, font, color);
@@ -564,153 +771,129 @@ impl Studio {
                                 right - xs[1] - 20.,
                                 &cells[0],
                                 FontId::proportional(14.),
-                                COLORS[state],
+                                colors.status[state],
                             );
                         }
-                        resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_ui(|ui| {
-                            ui.label(file.path.display().to_string());
-                            if let Some(Ok(report)) = &file.scan {
-                                let (msg, color) = review::summary(report, j, self.threshold);
-                                ui.colored_label(color, msg);
-                            }
-                        });
+                        resp.on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_ui(|ui| {
+                                ui.label(file.path.display().to_string());
+                                if let Some(Ok(report)) = &file.scan {
+                                    let page = &report.pages[j];
+                                    let [w, h] = page.size_mm;
+                                    ui.label(format!("{w:.3} × {h:.3} mm ({})", page.size_source));
+                                    if page_dimensions(page.size_mm).1 == "px" {
+                                        ui.label("Estimated pixels at 72 PPI");
+                                    }
+                                    if entry.values[1].ends_with("(np)") {
+                                        ui.label(format!("{} · No profile", entry.values[1]));
+                                    } else {
+                                        ui.label(&cells[3]);
+                                    }
+                                    if !entry.values[2].is_empty() {
+                                        ui.label(format!("{} PPI", cells[4]));
+                                    }
+                                    let (msg, level) = review::summary(report, j, self.threshold);
+                                    ui.colored_label(colors.status[level], msg);
+                                }
+                            });
                     }
+                    Self::import_buttons(b, ui, pos2(x + 52., origin + total_height + 25.), false);
                 });
         });
-        border(&p, rect(x, 143., width, y - 143.), 7, LINE);
+        border(&p, rect(x, 18., width, h - 36.), 7, colors.line);
+        if rows.is_empty() || b.files.len() != file_count {
+            border(
+                &p,
+                rect(split + 10., 18., w - split - 28., h - 36.),
+                7,
+                colors.line,
+            );
+            self.page = 0;
+            self.viewer.clear();
+            return;
+        }
         let f = &b.files[b.selected];
-        let selected = rows.iter().find(|r| (r.file, r.page) == (b.selected, self.page)).unwrap();
+        let selected = rows
+            .iter()
+            .find(|r| (r.file, r.page) == (b.selected, self.page))
+            .unwrap();
         let cells = &selected.cells;
-        let detail = rect(x, y + 17., width, 174.);
-        border(&p, detail, 9, LINE);
-        let mid = y + 44.;
-        paper(&p, rect(x + 19., mid - 15., 24., 30.));
-        fit(&p, x + 56., mid, width - 545., &f.name(), FontId::proportional(17.), INK);
-        if action(
-            ui,
-            rect(right - 480., mid - 15., 145., 30.),
-            "all",
-            "All checks",
-            "",
-            matches!(f.scan, Some(Ok(_))),
-        ) {
-            self.details = true;
+        let x = split + 10.;
+        let right = w - 18.;
+        let width = right - x;
+        let y = h - 208.;
+        let panel = rect(x, 18., width, h - 36.);
+        border(&p, panel, 7, colors.line);
+        let x = x + 14.;
+        let right = right - 14.;
+        let width = right - x;
+        fit(
+            &p,
+            x,
+            45.,
+            width - 42.,
+            &f.name(),
+            FontId::proportional(17.),
+            colors.ink,
+        );
+        if let Some(Ok(report)) = &f.scan {
+            let area = rect(x, 68., width, y - 84.);
+            self.viewer
+                .show(ui, area, &f.path, self.page, &report.pages[self.page]);
+        } else {
+            self.viewer.clear();
         }
         let (can_trim, trim_hint) = match &f.scan {
             Some(Ok(report)) => {
-                let missing = report.pages.iter().filter(|p| p.size_source != "TrimBox").count();
+                let missing = report
+                    .pages
+                    .iter()
+                    .filter(|p| p.size_source != "TrimBox")
+                    .count();
                 if missing == report.pages.len() {
                     (false, "No TrimBox. Trim size unknown")
                 } else if missing > 0 {
-                    (
-                        true,
-                        "Pages without a TrimBox will stay unchanged",
-                    )
+                    (true, "Pages without a TrimBox will stay unchanged")
                 } else {
-                    (true, "")
+                    (true, "Trim PDF")
                 }
             }
             _ => (false, "Preflight required"),
         };
-        let trim_clicked = action(
-            ui,
-            rect(right - 325., mid - 15., 165., 30.),
-            "crop",
-            "Trim PDF",
-            trim_hint,
-            can_trim && !b.exporting(),
-        );
-        if action(
-            ui,
-            rect(right - 150., mid - 15., 135., 30.),
-            "close",
-            "Remove",
-            "",
-            true,
-        ) {
-            b.remove();
-            self.page = 0;
-            return;
-        }
-        line(&p, pos2(x + 1., mid + 26.), pos2(right - 1., mid + 26.), LINE);
-        let sy = mid + 26.;
-        let Some(Ok(report)) = &f.scan else {
-            fit(&p, x + 20., sy + 49., width - 48., &cells[0], FontId::monospace(14.), INK);
-            return;
-        };
-        let page = &report.pages[self.page];
-        let [a, d] = page.size_mm;
-        let factor = (102. / a.max(0.001)).min(63. / d.max(0.001));
-        let diagram = Rect::from_center_size(
-            pos2(x + 87., sy + 60.),
-            vec2((a * factor) as f32, (d * factor) as f32),
-        );
-        if let Some([l, t, r, bt]) = page.bleed_mm {
-            let pad = |v: f64| if v > 0. { (v * factor) as f32 + 3. } else { 0. };
-            let outer = Rect::from_min_max(
-                diagram.min - vec2(pad(l), pad(t)).min(Vec2::splat(14.)),
-                diagram.max + vec2(pad(r), pad(bt)).min(Vec2::splat(14.)),
-            );
-            p.rect_filled(outer, 0, PEACH);
-            border(&p, outer, 0, ORANGE);
-        }
-        p.rect_filled(diagram, 0, WHITE);
-        border(&p, diagram, 0, INK);
-        mono(&p, diagram.center().x - 6., diagram.center().y, &cells[0], 12., MUTED);
-        let split = x + width * 0.55;
-        line(&p, pos2(split, sy + 14.), pos2(split, sy + 105.), LINE);
-        let (note, accent) = review::summary(report, self.page, self.threshold);
-        let (colors, fonts) = review::colors_and_fonts(page);
-        let font_color = if page.artwork.as_ref().is_ok_and(|a| !a.checks.missing_fonts.is_empty())
-        {
-            RED
+        let trim = rect(right - 32., 29., 32., 32.);
+        let trim_clicked = if can_trim && !b.exporting() {
+            flat_action(ui, trim, "crop", "", trim_hint)
         } else {
-            INK
-        };
-        let data = [
-            (
-                x + 174.,
-                split,
-                "Page",
-                format!("{}/{} · {}", self.page + 1, report.pages.len(), page.size_source),
-                INK,
-            ),
-            (x + 174., split, "Size", format!("{} × {} mm", mm(a), mm(d)), INK),
-            (
-                x + 174.,
-                split,
-                "Bleed",
-                if page.bleed_mm.is_some() {
-                    format!("{} mm", cells[2])
+            icon(&p, trim.center(), "crop", Color32::from_gray(165));
+            ui.interact(trim, Id::new("disabled-trim"), Sense::hover())
+                .on_hover_text(if b.exporting() {
+                    "Saving PDF…"
                 } else {
-                    cells[2].clone()
-                },
-                INK,
-            ),
-            (split + 20., right, "Colors", colors, INK),
-            (split + 20., right, "Fonts", fonts, font_color),
-            (split + 20., right, "Preflight", note, accent),
-        ];
-        for (i, (l, end, key, val, c)) in data.iter().enumerate() {
-            let cy = sy + 30. + (i % 3) as f32 * 30.;
-            text(&p, *l, cy, key, 14., MUTED);
-            fit(&p, l + 82., cy, end - l - 91., val, FontId::monospace(13.), *c);
-            let tooltip = if i == 2 {
-                format!("{} · left / top / right / bottom", val)
-            } else {
-                val.clone()
-            };
-            ui.interact(
-                rect(*l, cy - 13., end - l - 10., 26.),
-                Id::new(("detail", i)),
-                Sense::hover(),
-            )
-            .on_hover_text(tooltip);
-        }
-        if self.details {
-            self.details =
-                review::details(ui.ctx(), &f.name(), report, self.page, cells, self.threshold);
-        }
+                    trim_hint
+                });
+            false
+        };
+        let Some(Ok(report)) = &f.scan else {
+            fit(
+                &p,
+                x,
+                panel.center().y,
+                width,
+                &cells[0],
+                FontId::monospace(14.),
+                colors.ink,
+            );
+            return;
+        };
+        review::columns(
+            ui,
+            rect(x, y, width, h - y - 29.),
+            &f.path,
+            report,
+            self.page,
+            cells,
+            self.threshold,
+        );
         if trim_clicked {
             b.save_trimmed(ui.ctx());
         }
@@ -721,19 +904,27 @@ impl Studio {
 fn mixed_pdf_rows_keep_group_color_and_click_targets() {
     let ctx = Context::default();
     setup(&ctx);
+    ctx.set_theme(Theme::Light);
+    let colors = palette(false);
     let mut batch = Batch::default();
     for (name, count) in [("A.pdf", 2), ("B.pdf", 1), ("C.pdf", 2)] {
         let mut report = trimbox::inspect("tests/print.pdf").unwrap();
         report.pages.truncate(count);
-        batch.files.push(batch::File { path: name.into(), scan: Some(Ok(report)) });
+        batch.files.push(batch::File {
+            path: name.into(),
+            scan: Some(Ok(report)),
+        });
     }
     let mut studio = Studio {
         batch,
-        filter: 0,
-        query: String::new(),
+        viewer: viewer::Viewer::default(),
+        window_theme: WindowTheme::default(),
+
         page: 0,
         threshold: 300,
-        details: false,
+        filter: 0,
+        expanded: HashSet::new(),
+
         tray: tray::Tray::default(),
     };
     let frame = |app: &mut Studio, time, events| {
@@ -744,15 +935,35 @@ fn mixed_pdf_rows_keep_group_color_and_click_targets() {
             ..Default::default()
         };
         ctx.run(input, |ctx| {
-            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| app.results(ui, 1000., 570.));
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                app.footer(ui, 1000., 570.);
+                app.results(ui, 1000., 570.);
+            });
         })
     };
+    studio.batch.files[2].path = "tests/print.pdf/missing.pdf".into();
     let output = frame(&mut studio, 0., vec![]);
+    let count_groups = |out: &FullOutput| {
+        out.shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, Shape::Rect(r) if colors.groups.contains(&r.fill)))
+            .count()
+    };
+    assert_eq!(count_groups(&output), 2);
+    studio.filter = 1;
+    assert_eq!(count_groups(&frame(&mut studio, 0.01, vec![])), 0);
+    studio.filter = 0;
+    for file in &studio.batch.files {
+        studio.expanded.insert(file.path.clone());
+    }
+    let output = frame(&mut studio, 0.02, vec![]);
     let groups: Vec<_> = output
         .shapes
         .iter()
         .filter_map(|s| match &s.shape {
-            Shape::Rect(r) if GROUP_TINTS.contains(&r.fill) => Some((r.fill, r.rect)),
+            Shape::Rect(r) if colors.groups.contains(&r.fill) && r.rect.height() == 36. => {
+                Some((r.fill, r.rect))
+            }
             _ => None,
         })
         .collect();
@@ -761,12 +972,10 @@ fn mixed_pdf_rows_keep_group_color_and_click_targets() {
     assert_ne!(groups[1].0, groups[2].0);
     assert_eq!(groups[2].0, groups[3].0);
     assert_eq!(groups[0].1.height(), 36.);
-    assert_eq!(groups[2].1.top() - groups[1].1.bottom(), 46.);
+    assert_eq!(groups[2].1.top() - groups[1].1.bottom(), 92.);
 
-    // У нижней границы видна только часть последней страницы.
     let last = groups[3].1.left_top() + vec2(50., 8.);
     // Проверяем двойной клик без запуска внешнего приложения.
-    studio.batch.files[2].path = "tests/print.pdf/missing.pdf".into();
     let click = |studio: &mut Studio, pos, time| {
         for (pressed, time) in [(true, time), (false, time + 0.02)] {
             let event = Event::PointerButton {
@@ -786,17 +995,109 @@ fn mixed_pdf_rows_keep_group_color_and_click_targets() {
     click(&mut studio, last, 2.1);
     assert_eq!(studio.batch.message, "Source PDF not found");
 
-    click(&mut studio, pos2(565., 404.), 3.);
-    assert!(studio.details);
-    frame(&mut studio, 3.2, vec![]);
-    let escape = Event::Key {
-        key: Key::Escape,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: Modifiers::NONE,
-    };
-    frame(&mut studio, 3.4, vec![escape]);
-    assert!(!studio.details);
+    let output = frame(&mut studio, 3., vec![]);
+    let labels: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        })
+        .collect();
+    for label in [
+        "FILE",
+        "SIZE",
+        "PROFILE",
+        "PPI",
+        "TEXT",
+        "Page & images",
+        "Color",
+        "Text",
+    ] {
+        assert!(labels.contains(&label));
+    }
+    for hidden in [
+        "All checks",
+        "TRIM, MM",
+        "Findings",
+        "Other pages",
+        "1/2",
+        "Page 2 / 2",
+    ] {
+        assert!(!labels.contains(&hidden));
+    }
+    assert!(
+        labels
+            .iter()
+            .any(|label| label.ends_with(" mm") && label.contains('×'))
+    );
     assert_eq!((studio.batch.selected, studio.page), (2, 1));
+    click(&mut studio, pos2(55., 76.), 4.);
+    assert_eq!(count_groups(&frame(&mut studio, 4.1, vec![])), 4);
+    click(&mut studio, pos2(55., 76.), 5.);
+    assert_eq!(count_groups(&frame(&mut studio, 5.1, vec![])), 6);
+    for (i, file) in studio.batch.files.iter_mut().enumerate() {
+        let report = file.scan.as_mut().unwrap().as_mut().unwrap();
+        for page in &mut report.pages {
+            page.size_source = "TrimBox";
+            page.size_mm = [90., 50.];
+            page.bleed_mm = Some([3.; 4]);
+            let mut art = trimbox::Artwork::default();
+            art.checks.painted = true;
+            page.artwork = Ok(art);
+        }
+        report.profiles = vec!["ICC".into()];
+        if i == 0 {
+            report.pages[1].bleed_mm = Some([-1.; 4]);
+        }
+        if i == 2 {
+            report.pages[1].bleed_mm = None;
+        }
+    }
+    for (x, filter, visible) in [(281., 1, 0), (303., 3, 3), (325., 2, 3), (347., 0, 6)] {
+        let time = f64::from(x);
+        click(&mut studio, pos2(x, 526.), time);
+        assert_eq!(studio.filter, filter);
+        assert_eq!(studio.batch.files.len(), 3);
+        assert_eq!(
+            studio.batch.selected,
+            [2, 1, 2, 0][filter],
+            "filter {filter}"
+        );
+        assert_eq!(
+            count_groups(&frame(&mut studio, time + 0.1, vec![])),
+            visible
+        );
+    }
+}
+
+#[test]
+fn missing_values_leave_empty_cells() {
+    let mut report = trimbox::inspect("tests/print.pdf").unwrap();
+    report.profiles.clear();
+    report.pages[1]
+        .artwork
+        .as_mut()
+        .unwrap()
+        .checks
+        .colors
+        .clear();
+    let cells = batch::File::checked_rows(&report).nth(1).unwrap();
+    assert_eq!(
+        display_values(&report.pages[1], &cells),
+        ["", "", "", "No text"]
+    );
+    for (space, expected) in [("RGB", "RGB (np)"), ("CMYK", "RGB/CMYK (np)")] {
+        report.pages[1]
+            .artwork
+            .as_mut()
+            .unwrap()
+            .checks
+            .colors
+            .insert(space.into());
+        assert_eq!(display_values(&report.pages[1], &cells)[1], expected);
+    }
+    report.pages[1].artwork = Err("unavailable".into());
+    let cells = batch::File::checked_rows(&report).nth(1).unwrap();
+    assert_eq!(display_values(&report.pages[1], &cells), ["", "", "", ""]);
 }

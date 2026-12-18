@@ -8,20 +8,13 @@ sealed class PageGuides : FrameworkElement
 {
     internal const double Gutter = 32;
     internal static readonly string[] Order = { "MediaBox","CropBox","ArtBox","BleedBox","TrimBox" };
-    static readonly Brush[] colors = {
-        new SolidColorBrush(Color.FromRgb(115,125,140)),
-        new SolidColorBrush(Color.FromRgb(34,112,192)),
-        new SolidColorBrush(Color.FromRgb(138,84,184)),
-        new SolidColorBrush(Color.FromRgb(214,55,79)),
-        new SolidColorBrush(Color.FromRgb(0,141,96))
-    };
+    internal static readonly Brush TrimColor = new SolidColorBrush(Color.FromRgb(214,55,79));
+    static readonly Pen trimPen = new Pen(TrimColor,1);
     static readonly Pen hairline = new Pen(new SolidColorBrush(Color.FromRgb(158,167,179)),1);
-    static readonly Brush ink = new SolidColorBrush(Color.FromRgb(52,59,69));
+    static readonly Brush ink = WindowColors.Secondary;
     static readonly Typeface face = new Typeface("IBM Plex Mono, Consolas, Segoe UI");
     PdfChecks.Sheet sheet;
     bool outlines = true;
-
-    internal static Brush ColorFor(string name) { return colors[Array.IndexOf(Order,name)]; }
 
     public void Show(PdfChecks.Sheet data, bool drawBoxes)
     {
@@ -42,14 +35,9 @@ sealed class PageGuides : FrameworkElement
             var r = new Rect(page.X + box.X*page.Width,page.Y + box.Y*page.Height,
                 box.Width*page.Width,box.Height*page.Height);
             if (name == sheet.SizeSource && page.Contains(r)) measured = r;
-            if (!outlines || !page.IntersectsWith(r) || r.Width < 1 || r.Height < 1) continue;
-            var pen = new Pen(ColorFor(name),1);
-            if (name == "BleedBox") pen.DashStyle = DashStyles.Dash;
-            if (name == "ArtBox") pen.DashStyle = DashStyles.Dot;
-            // Keep the outside stroke inside the bitmap without inventing off-page edges.
+            if (!outlines || name != "TrimBox" || !page.IntersectsWith(r) || r.Width <= 1 || r.Height <= 1) continue;
             r.Inflate(-0.5,-0.5);
-            dc.DrawRectangle(null,new Pen(new SolidColorBrush(Color.FromArgb(120,255,255,255)),2.5),r);
-            dc.DrawRectangle(null,pen,r);
+            dc.DrawRectangle(null,trimPen,r);
         }
         dc.Pop();
         Dimension(dc,measured.Left,measured.Right,sheet.WidthMm);

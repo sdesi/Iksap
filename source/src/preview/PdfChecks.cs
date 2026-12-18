@@ -71,11 +71,11 @@ sealed class PdfChecks : DockPanel
         });
     }
 
-    static readonly Brush muted = new SolidColorBrush(Color.FromRgb(103,108,119));
-    static readonly Brush rule = new SolidColorBrush(Color.FromRgb(226,228,232));
+    static readonly Brush muted = WindowColors.Secondary;
+    static readonly Brush rule = WindowColors.Rule;
     static readonly Brush[] ink = {
-        new SolidColorBrush(Color.FromRgb(28,29,31)), new SolidColorBrush(Color.FromRgb(0,130,92)),
-        new SolidColorBrush(Color.FromRgb(185,70,6)), new SolidColorBrush(Color.FromRgb(196,40,69))
+        WindowColors.Text, WindowColors.Success,
+        WindowColors.Warning, WindowColors.Error
     };
     static readonly string[] states = { "Checking…", "Passed", "Warnings", "Errors" };
     readonly StackPanel rows = new StackPanel { Margin = new Thickness(17,0,17,14) };
@@ -102,7 +102,7 @@ sealed class PdfChecks : DockPanel
     public PdfChecks(InkMeter meter, Action<int> navigate)
     {
         go = navigate;
-        Background = Brushes.White;
+        Background = WindowColors.Background;
         TextOptions.SetTextFormattingMode(this,TextFormattingMode.Display);
         var title = new DockPanel { Margin = new Thickness(17,14,17,13) };
         status.VerticalAlignment = VerticalAlignment.Center;
@@ -246,8 +246,9 @@ sealed class PdfChecks : DockPanel
         foreach (var name in PageGuides.Order.Reverse()) {
             if (!sheet.Boxes.ContainsKey(name)) continue;
             var item = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0,3,12,3) };
-            item.Children.Add(new Border { Background = PageGuides.ColorFor(name), Width = 12, Height = 2,
-                Margin = new Thickness(0,0,5,0) });
+            if (name == "TrimBox")
+                item.Children.Add(new Border { Background = PageGuides.TrimColor, Width = 12, Height = 2,
+                    Margin = new Thickness(0,0,5,0) });
             item.Children.Add(Text(name,ink[0],12,name == sheet.SizeSource));
             legend.Children.Add(item);
         }
@@ -289,7 +290,7 @@ sealed class PdfChecks : DockPanel
                 int target = indices[i];
                 var other = report.Pages[target];
                 var text = "Page " + (target+1) + "  ·  " + String.Join(" · ",other.Issues.Select(x => x.Value));
-                var link = new Button { Content = Text(text,ink[other.Level]), Background = Brushes.White,
+                var link = new Button { Content = Text(text,ink[other.Level]), Background = WindowColors.Background,
                     HorizontalContentAlignment = HorizontalAlignment.Stretch, BorderThickness = new Thickness(0),
                     Padding = new Thickness(0,5,0,5), Cursor = System.Windows.Input.Cursors.Hand,
                     ToolTip = "Go to page " + (target+1), Focusable = false };
@@ -297,7 +298,7 @@ sealed class PdfChecks : DockPanel
                 group.Children.Add(link);
             }
             if (end < indices.Length) {
-                var more = new Button { Content = "Show more", Background = Brushes.White, BorderBrush = rule };
+                var more = new Button { Content = "Show more", Foreground = WindowColors.Text, Background = WindowColors.Background, BorderBrush = rule };
                 more.Click += delegate { group.Children.Remove(more); append(end); };
                 group.Children.Add(more);
             }
