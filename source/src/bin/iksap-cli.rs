@@ -25,14 +25,14 @@ fn run() -> ExitCode {
     let paths = env::args_os().skip(1);
     if paths.len() == 0 {
         eprintln!(
-            "Usage: trimbox file.pdf [more.pdf …]"
+            "Usage: iksap-cli file.pdf [more.pdf …]"
         );
         return ExitCode::from(2);
     }
     let mut status = ExitCode::SUCCESS;
     for path in paths {
         println!("\n{}", path.to_string_lossy());
-        let report = match trimbox::inspect(&path) {
+        let report = match iksap::inspect(&path) {
             Ok(report) => report,
             Err(e) => {
                 println!("  Read error — {e}");

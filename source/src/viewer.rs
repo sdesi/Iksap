@@ -10,30 +10,64 @@ use std::{
 fn render(path: &Path, page: usize) -> Option<ColorImage> {
     use std::{os::windows::process::CommandExt, process::Command};
     let program = crate::tray::preview_program().ok()?;
-    let output = Command::new(&program)
+    let mut child = Command::new(&program)
         .current_dir(program.parent()?)
         .creation_flags(0x08000000)
         .args(["--page", &page.to_string()])
         .arg(std::path::absolute(path).ok()?)
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .spawn()
         .ok()?;
-    let bytes = output.stdout;
-    if !output.status.success() || bytes.len() < 8 {
+    let image = child.stdout.take().and_then(read_bitmap);
+    if child.wait().ok()?.success() {
+        image
+    } else {
+        None
+    }
+}
+
+#[cfg(any(windows, test))]
+fn read_bitmap(mut input: impl std::io::Read) -> Option<ColorImage> {
+    let mut header = [0; 8];
+    input.read_exact(&mut header).ok()?;
+    let w = u32::from_le_bytes(header[..4].try_into().ok()?) as usize;
+    let h = u32::from_le_bytes(header[4..].try_into().ok()?) as usize;
+    if !(1..=2400).contains(&w) || !(1..=2400).contains(&h) {
         return None;
     }
-    let w = u32::from_le_bytes(bytes[..4].try_into().ok()?) as usize;
-    let h = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
-    if !(1..=2400).contains(&w) || !(1..=2400).contains(&h) || bytes.len() != 8 + w * h * 4 {
+    // Convert premultiplied BGRA as it arrives, keeping just one full image.
+    let mut pixels = Vec::with_capacity(w * h);
+    let mut buffer = [0u8; 65536];
+    while pixels.len() < w * h {
+        let n = ((w * h - pixels.len()) * 4).min(buffer.len());
+        input.read_exact(&mut buffer[..n]).ok()?;
+        pixels.extend(
+            buffer[..n]
+                .chunks_exact(4)
+                .map(|p| Color32::from_rgba_premultiplied(p[2], p[1], p[0], p[3])),
+        );
+    }
+    if input.read(&mut buffer[..1]).ok()? != 0 {
         return None;
     }
-    let pixels = bytes[8..]
-        .chunks_exact(4)
-        .map(|p| Color32::from_rgba_premultiplied(p[2], p[1], p[0], p[3]))
-        .collect();
     Some(ColorImage {
         size: [w, h],
         pixels,
     })
+}
+
+#[test]
+fn streamed_bitmap_checks_size_and_channel_order() {
+    let mut data = vec![1, 0, 0, 0, 1, 0, 0, 0, 10, 20, 30, 255];
+    assert_eq!(
+        read_bitmap(&data[..]).unwrap().pixels[0].to_array(),
+        [30, 20, 10, 255]
+    );
+    assert!(read_bitmap(&data[..11]).is_none());
+    data.push(0);
+    assert!(read_bitmap(&data[..]).is_none());
+    data[3] = 1;
+    assert!(read_bitmap(&data[..]).is_none());
 }
 
 #[cfg(not(windows))]
@@ -62,14 +96,7 @@ impl Viewer {
         self.pan = Vec2::ZERO;
     }
 
-    pub fn show(
-        &mut self,
-        ui: &mut Ui,
-        area: Rect,
-        path: &Path,
-        page: usize,
-        data: &trimbox::Page,
-    ) {
+    pub fn show(&mut self, ui: &mut Ui, area: Rect, path: &Path, page: usize, data: &iksap::Page) {
         if !self
             .key
             .as_ref()
@@ -166,7 +193,7 @@ fn boxes_follow_page_pan_and_keep_off_crop_edges() {
     );
 }
 
-fn visible_uv(page: &trimbox::Page) -> Rect {
+fn visible_uv(page: &iksap::Page) -> Rect {
     // Windows renders the intersection of CropBox and MediaBox.
     let full = rect(0., 0., 1., 1.);
     let bounds = |name| {
@@ -191,7 +218,7 @@ fn visible_uv(page: &trimbox::Page) -> Rect {
 
 #[test]
 fn preview_fits_trim_and_falls_back_to_rendered_crop() {
-    let mut report = trimbox::inspect("tests/print.pdf").unwrap();
+    let mut report = iksap::inspect("tests/print.pdf").unwrap();
     let page = &mut report.pages[0];
     let full = rect(0., 0., 1., 1.);
     page.boxes.retain(|b| b.name != "BleedBox");
@@ -200,7 +227,7 @@ fn preview_fits_trim_and_falls_back_to_rendered_crop() {
     page.size_mm = [75., 50.];
     let uv = visible_uv(page);
     assert!((uv.left() - 0.095).abs() < 0.0001 && (uv.bottom() - 0.78).abs() < 0.0001);
-    page.boxes.push(trimbox::PageBox {
+    page.boxes.push(iksap::PageBox {
         name: "BleedBox",
         edges: [0., 0., 1., 1.],
     });
@@ -217,7 +244,7 @@ fn preview_fits_trim_and_falls_back_to_rendered_crop() {
     assert_eq!(visible_uv(page), full);
 }
 
-fn guides(p: Painter, canvas: Rect, target: Rect, uv: Rect, page: &trimbox::Page) {
+fn guides(p: Painter, canvas: Rect, target: Rect, uv: Rect, page: &iksap::Page) {
     let drawing = p.with_clip_rect(canvas.intersect(target).expand(0.5));
     let full_size = target.size() / uv.size();
     let full = Rect::from_min_size(target.min - full_size * uv.min.to_vec2(), full_size);

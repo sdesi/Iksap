@@ -1,14 +1,46 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
+// Native Windows .res records, accepted directly by rust-lld and link.exe.
+fn resource(out: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
+    out.extend((data.len() as u32).to_le_bytes());
+    out.extend(32u32.to_le_bytes());
+    for word in [0xffff, kind, 0xffff, id, 0, 0, 0, 0, 0, 0, 0, 0] {
+        out.extend(word.to_le_bytes());
+    }
+    out.extend(data);
+    out.resize(out.len().next_multiple_of(4), 0);
+}
+
+fn window_icon() {
+    let mut res = Vec::new();
+    resource(&mut res, 0, 0, &[]);
+    let mut group = vec![0, 0, 1, 0, 1, 0, 32, 32, 0, 0, 1, 0, 32, 0];
+    // 32-bit DIB with a separate transparent mask, solid black like theme::logo.
+    let mut image = Vec::new();
+    for value in [40u32, 32, 64, 0x00200001, 0, 4096, 0, 0, 0, 0] {
+        image.extend(value.to_le_bytes());
+    }
+    image.extend([0, 0, 0, 255].repeat(32 * 32));
+    image.extend([0; 128]);
+    group.extend((image.len() as u32).to_le_bytes());
+    group.extend(1u16.to_le_bytes());
+    resource(&mut res, 3, 1, &image);
+    resource(&mut res, 14, 1, &group);
+    let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("Iksap.res");
+    fs::write(&path, res).unwrap();
+    println!("cargo:rustc-link-arg-bin=Iksap={}", path.display());
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=src/preview");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    window_icon();
     // .NET Framework и метаданные WinRT входят в Windows 10/11.
     let windows = PathBuf::from(env::var_os("SystemRoot").unwrap());
     let fx = windows.join(r"Microsoft.NET\Framework64\v4.0.30319");
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("StudioPreview.exe");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("IksapPreview.exe");
     let mut csc = Command::new(fx.join("csc.exe"));
     csc.args([
         "/nologo",

@@ -134,7 +134,7 @@ sealed class Explorer : NativeWindow, IDisposable
     public Explorer(Action<Listing> openFile)
     {
         open = openFile;
-        CreateHandle(new CreateParams { Caption = "TrimBox Quick View" });
+        CreateHandle(new CreateParams { Caption = "Iksap Quick View" });
         changed = delegate { Refresh(); };
         foreground = SetWinEventHook(3, 3, IntPtr.Zero, changed, 0, 0, 0);
         focus = SetWinEventHook(0x8005, 0x8005, IntPtr.Zero, changed, 0, 0, 0);

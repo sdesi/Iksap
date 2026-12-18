@@ -13,7 +13,7 @@ using Windows.Storage.Streams;
 static class Render
 {
     const int MaxEdge = 2400;
-    internal static string Studio;
+    internal static string Iksap;
     const string Formats = "|.pdf|.ai|.ait|.indd|.indt|.eps|.svg|.jpg|.jpeg|.jfif|.jpe|.png|.bmp|.gif|.tif|.tiff|.ico|.webp|.avif|.heic|.heif|.jxl|.wdp|.jxr|.psd|.psb|.dng|.nef|.arw|.cr2|.cr3|.raf|.rw2|.orf|";
 
     public static bool Supports(string path)
@@ -36,7 +36,7 @@ static class Render
         pages = 1;
         string ext = Path.GetExtension(path).ToLowerInvariant();
         if (ext == ".svg") {
-            var start = new ProcessStartInfo(Studio, "--preview-svg \"" + path + "\"") {
+            var start = new ProcessStartInfo(Iksap, "--preview-svg \"" + path + "\"") {
                 UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true
             };
             using (var process = Process.Start(start))

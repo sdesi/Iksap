@@ -12,7 +12,7 @@
     },
     "tasks": [
         {
-            "label": "Studio — автосборка и перезапуск",
+            "label": "Iksap — автосборка и перезапуск",
             "type": "process",
             "command": "${env:SystemRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
             "options": { "cwd": "${workspaceFolder}" },
@@ -22,27 +22,28 @@
             "presentation": { "panel": "dedicated", "clear": true }
         },
         {
-            "label": "Studio — собрать и запустить",
-            "type": "process",
-            "command": "${env:USERPROFILE}\\.cargo\\bin\\cargo.exe",
-            "args": ["run", "--release", "--locked", "--bin", "TrimBox-Studio"],
+            "label": "Iksap — собрать и запустить",
+            "type": "shell",
+            "command": ".\\dev\\Iksap.cmd",
+            "options": { "cwd": "${workspaceFolder}" },
             "group": "build"
         },
         {
-            "label": "Studio — только сборка",
-            "type": "process",
-            "command": "${env:USERPROFILE}\\.cargo\\bin\\cargo.exe",
-            "args": ["build", "--release", "--locked", "--bin", "TrimBox-Studio"],
+            "label": "Iksap — только сборка",
+            "type": "shell",
+            "command": ".\\dev\\Iksap.cmd",
+            "args": ["--build-only"],
+            "options": { "cwd": "${workspaceFolder}" },
             "group": "build"
         },
         {
-            "label": "Studio — открыть тестовый PDF",
+            "label": "Iksap — открыть тестовый PDF",
             "type": "process",
             "command": "${env:USERPROFILE}\\.cargo\\bin\\cargo.exe",
-            "args": ["run", "--release", "--locked", "--bin", "TrimBox-Studio", "--", "../Example.pdf"]
+            "args": ["run", "--release", "--locked", "--bin", "Iksap", "--", "../dev/Example.pdf"]
         },
         {
-            "label": "Studio — проверить тесты",
+            "label": "Iksap — проверить тесты",
             "type": "process",
             "command": "${env:USERPROFILE}\\.cargo\\bin\\cargo.exe",
             "args": ["test", "--release", "--locked"],

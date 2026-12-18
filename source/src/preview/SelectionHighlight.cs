@@ -52,7 +52,7 @@ sealed class SelectionHighlight : IDisposable
     {
         if (bounds.IsEmpty || bounds.Width < 24 || bounds.Height < 16) { Hide(); return; }
         if (source == null) {
-            var config = new HwndSourceParameters("TrimBox · Quick Preflight") {
+            var config = new HwndSourceParameters("Iksap · Quick Preflight") {
                 WindowStyle = unchecked((int)0x80000000), // WS_POPUP
                 ExtendedWindowStyle = 0x08000000 | 0x80 | 0x20, // NOACTIVATE | TOOLWINDOW | TRANSPARENT
                 UsesPerPixelOpacity = true, Width = 1, Height = 1

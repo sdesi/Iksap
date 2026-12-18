@@ -4,7 +4,7 @@ use lopdf::{Document, Object, ObjectId, decode_text_string, dictionary};
 use std::collections::HashSet;
 use std::io::{BufWriter, Write};
 use std::path::Path;
-use trimbox::Result;
+use iksap::Result;
 
 struct Layer {
     id: ObjectId,

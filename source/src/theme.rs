@@ -104,7 +104,7 @@ fn caption(hwnd: isize, dark: bool, fill: Color32) -> Color32 {
 
 pub fn setup(ctx: &Context) {
     ctx.set_theme(ThemePreference::System);
-    let mut fonts = FontDefinitions::default();
+    let mut fonts = FontDefinitions::empty();
     for (name, family, bytes) in [
         (
             "Plex",
@@ -122,8 +122,8 @@ pub fn setup(ctx: &Context) {
             .insert(name.into(), FontData::from_static(bytes).into());
         fonts
             .families
-            .get_mut(&family)
-            .unwrap()
+            .entry(family)
+            .or_default()
             .insert(0, name.into());
     }
     ctx.set_fonts(fonts);

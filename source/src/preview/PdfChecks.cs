@@ -31,7 +31,7 @@ sealed class PdfChecks : DockPanel
 
     internal static Report Read(string file, int limit, CancellationToken token)
     {
-        return QuickCheck.Run(file,limit,token,true,delegate(StreamReader input) {
+        return QuickCheck.Run(file,limit,token,delegate(StreamReader input) {
             var result = new Report { Level = int.Parse(input.ReadLine()) };
             if (result.Level < 1 || result.Level > 3) throw new InvalidDataException();
             Sheet sheet = null;

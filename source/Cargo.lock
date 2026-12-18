@@ -670,18 +670,11 @@ dependencies = [
  "bytemuck",
  "ecolor",
  "emath",
- "epaint_default_fonts",
  "log",
  "nohash-hasher",
  "parking_lot",
  "profiling",
 ]
-
-[[package]]
-name = "epaint_default_fonts"
-version = "0.31.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc7e7a64c02cf7a5b51e745a9e45f60660a286f151c238b9d397b3e923f5082f"
 
 [[package]]
 name = "equivalent"
@@ -1147,6 +1140,17 @@ checksum = "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714"
 dependencies = [
  "icu_normalizer",
  "icu_properties",
+]
+
+[[package]]
+name = "iksap"
+version = "0.2.0"
+dependencies = [
+ "eframe",
+ "lopdf",
+ "raw-window-handle",
+ "resvg",
+ "rfd",
 ]
 
 [[package]]
@@ -2573,17 +2577,6 @@ name = "tracing-core"
 version = "0.1.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
-
-[[package]]
-name = "trimbox"
-version = "0.2.0"
-dependencies = [
- "eframe",
- "lopdf",
- "raw-window-handle",
- "resvg",
- "rfd",
-]
 
 [[package]]
 name = "ttf-parser"

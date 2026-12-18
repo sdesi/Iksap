@@ -38,7 +38,7 @@ abstract class CraftEngine : IDisposable
     class Reply { public Response result { get; set; } }
 
     static readonly Dictionary<string,DateTime> verified = new Dictionary<string,DateTime>();
-    protected readonly string folder = Path.Combine(Path.GetTempPath(), "TrimBox-" + Guid.NewGuid().ToString("N"));
+    protected readonly string folder = Path.Combine(Path.GetTempPath(), "Iksap-" + Guid.NewGuid().ToString("N"));
     readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 16777216 };
     readonly CancellationToken cancel;
     Process process;
@@ -56,6 +56,14 @@ abstract class CraftEngine : IDisposable
     }
 
     protected CraftEngine(CancellationToken token) { cancel = token; }
+
+    internal static string ToolPath(string app, string version, string file)
+    {
+        var root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var path = Path.Combine(root,"Iksap",app,version,file);
+        // Existing installations keep their verified binaries without duplicating them.
+        return File.Exists(path) ? path : Path.Combine(root,"TrimBox",app,version,file);
+    }
 
     internal static void CheckProgram(string program, string digest)
     {
@@ -75,8 +83,7 @@ abstract class CraftEngine : IDisposable
 
     protected void Start(string file, string app, string version, string digest, string args)
     {
-        var program = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "TrimBox", app, version, app.ToLowerInvariant() + "-cli.exe");
+        var program = ToolPath(app,version,app.ToLowerInvariant() + "-cli.exe");
         CheckProgram(program,digest);
         cancel.ThrowIfCancellationRequested();
         Directory.CreateDirectory(folder);
@@ -92,7 +99,7 @@ abstract class CraftEngine : IDisposable
         registration = cancel.Register(Stop);
         input = new StreamWriter(process.StandardInput.BaseStream, new UTF8Encoding(false)) { AutoFlush = true };
         Request("initialize", new { protocolVersion = "2024-11-05", capabilities = new {},
-            clientInfo = new { name = "TrimBox", version = "0.2" } });
+            clientInfo = new { name = "Iksap", version = "0.2" } });
         input.WriteLine("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
     }
 

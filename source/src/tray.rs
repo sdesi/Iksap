@@ -9,7 +9,7 @@ unsafe extern "system" {
 }
 
 // SVG рисуется в отдельном процессе. Внешние ссылки не загружаются.
-pub fn render_svg(path: &std::path::Path) -> trimbox::Result<()> {
+pub fn render_svg(path: &std::path::Path) -> iksap::Result<()> {
     use resvg::{tiny_skia, usvg};
     use std::io::{Read, Write};
     const LIMIT: u64 = 32 << 20;
@@ -70,7 +70,7 @@ impl Tray {
     pub fn set_limit(&self, limit: u32) {
         #[cfg(windows)]
         unsafe {
-            SetPropA(self.window, c"TrimBox.MinPpi".as_ptr(), limit as isize);
+            SetPropA(self.window, c"Iksap.MinPpi".as_ptr(), limit as isize);
         }
     }
 
@@ -123,7 +123,7 @@ impl Tray {
 fn run(window: isize, limit: u32) -> io::Result<()> {
     use std::os::windows::process::CommandExt;
     if window == 0 {
-        return Err(io::Error::other("Studio window not found"));
+        return Err(io::Error::other("Iksap window not found"));
     }
     let program = preview_program()?;
     let result = Command::new(&program)
@@ -144,14 +144,14 @@ fn run(window: isize, limit: u32) -> io::Result<()> {
 pub fn preview_program() -> io::Result<PathBuf> {
     static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = INSTALL.lock().unwrap();
-    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/StudioPreview.exe"));
+    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/IksapPreview.exe"));
     let root = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let dir = root.join("TrimBox").join("Preview");
+    let dir = root.join("Iksap").join("Preview");
     fs::create_dir_all(&dir)?;
     // Постоянный путь позволяет Windows запомнить настройку видимости значка.
-    let program = dir.join("StudioPreview.exe");
+    let program = dir.join("IksapPreview.exe");
     if !fs::read(&program).is_ok_and(|stored| stored == bytes.as_slice()) {
         let staging = dir.join(format!("preview-{}.tmp", std::process::id()));
         fs::write(&staging, bytes)?;

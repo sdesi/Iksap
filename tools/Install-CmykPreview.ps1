@@ -5,7 +5,7 @@ $hashes = @{
     'COPYING.txt' = '282751B8C98EE9E445346EB57A992C9ECBE25ED8DD554DF046777313E19B10F9'
     'mutool.exe' = '1FF045EEAB80A108A39760578001A547A31E8B663905F064088C4B2F82CBCF7F'
 }
-$dir = Join-Path $env:LOCALAPPDATA 'TrimBox\MuPDF\1.28.5'
+$dir = Join-Path $env:LOCALAPPDATA 'Iksap\MuPDF\1.28.5'
 $null = New-Item -ItemType Directory -Path $dir -Force
 foreach ($name in 'COPYING.txt','mutool.exe') {
     $src = (Resolve-Path -LiteralPath (Join-Path $Folder $name)).Path

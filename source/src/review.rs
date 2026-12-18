@@ -1,7 +1,7 @@
 use crate::{batch::File, theme::*};
 use eframe::egui::*;
 use std::io::{self, Write};
-use trimbox::{Page, Report};
+use iksap::{Page, Report};
 
 pub fn missing_profile(report: &Report) -> bool {
     report.profiles.is_empty()
@@ -300,7 +300,7 @@ mod tests {
     use super::*;
 
     fn clean_page() -> Page {
-        let mut art = trimbox::Artwork::default();
+        let mut art = iksap::Artwork::default();
         art.checks.painted = true;
         art.checks.colors.insert("CMYK".into());
         Page {

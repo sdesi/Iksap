@@ -1,4 +1,4 @@
-# Windows PowerShell 5.1. Test only, independent of Studio and Adobe executables.
+# Windows PowerShell 5.1. Test only, independent of Iksap and Adobe executables.
 param(
     [string]$Illustrator = 'C:\Program Files\Adobe\Adobe Illustrator 2025',
     [string]$Lab = "$PSScriptRoot\..\..\source\target\ai-lab"

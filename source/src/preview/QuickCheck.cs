@@ -178,11 +178,8 @@ sealed class QuickCheck : IDisposable
             current = next;
             if (working != null && !Selected(working)) cancel.Cancel();
             highlight.Draw(view,next.Area,next.Files.Values);
-            if (working == null && stable.ElapsedMilliseconds >= 300) {
-                var pending = next.Files.Values.FirstOrDefault(x => x.State == 0 && x.Bounds.IntersectsWith(next.Area))
-                    ?? next.Files.Values.FirstOrDefault(x => x.State == 0);
-                if (pending != null) Check(pending);
-            }
+            if (working == null && stable.ElapsedMilliseconds >= 80 &&
+                next.Files.Values.Any(x => x.State == 0)) Check(next);
         } catch (Exception) {
             // Вкладка закрылась или Проводник перестроил список во время чтения.
             reader = new Reader();
@@ -196,15 +193,20 @@ sealed class QuickCheck : IDisposable
         return current != null && current.Files.TryGetValue(item.Path,out match) && match.Stamp == item.Stamp;
     }
 
-    async void Check(Item item)
+    async void Check(Selection selection)
     {
-        working = item;
         cancel = new CancellationTokenSource();
         var token = cancel.Token;
+        var threshold = limit;
         try {
-            var result = await Task.Run(() => Scan(item.Path,limit,token));
-            if (!token.IsCancellationRequested && Selected(item)) {
-                if (result.Stamp != null && item.Stamp != result.Stamp) return;
+            using (var session = new ScanSession())
+            foreach (var item in selection.Files.Values.Where(x => x.State == 0)
+                .OrderByDescending(x => x.Bounds.IntersectsWith(selection.Area))) {
+                if (token.IsCancellationRequested || !Selected(item)) break;
+                working = item;
+                var result = await Task.Run(() => session.Scan(item.Path,threshold,token));
+                if (token.IsCancellationRequested || !Selected(item)) break;
+                if (result.Stamp != null && item.Stamp != result.Stamp) continue;
                 var active = current.Files[item.Path];
                 active.State = result.State;
                 active.Note = result.Note;
@@ -221,24 +223,29 @@ sealed class QuickCheck : IDisposable
     }
 
     // Читаем ответ построчно, чтобы не хранить вторую копию отчёта большого документа.
-    internal static T Run<T>(string path, int limit, CancellationToken token, bool detailed,
-        Func<StreamReader,T> read)
+    internal static T Run<T>(string path, int limit, CancellationToken token, Func<StreamReader,T> read)
     {
         token.ThrowIfCancellationRequested();
-        string mode = detailed ? "--preview-check " : "--quick-check ";
-        var start = new ProcessStartInfo(Render.Studio, mode + limit + " \"" + path + "\"") {
+        var start = new ProcessStartInfo(Render.Iksap, "--preview-check " + limit + " \"" + path + "\"") {
             UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardOutput = true, StandardOutputEncoding = Encoding.UTF8
         };
         using (var p = Process.Start(start))
-        using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
-        using (timeout.Token.Register(delegate { try { if (!p.HasExited) p.Kill(); } catch (Exception) {} })) {
-            timeout.CancelAfter(90000);
-            try {
+            return Timed(p,token,delegate {
                 var result = read(p.StandardOutput);
                 p.WaitForExit();
                 if (p.ExitCode != 0) throw new InvalidDataException();
                 return result;
+            });
+    }
+
+    static T Timed<T>(Process p, CancellationToken token, Func<T> read)
+    {
+        using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
+        using (timeout.Token.Register(delegate { try { if (!p.HasExited) p.Kill(); } catch (Exception) {} })) {
+            timeout.CancelAfter(90000);
+            try {
+                return read();
             } catch {
                 token.ThrowIfCancellationRequested();
                 if (timeout.IsCancellationRequested) throw new TimeoutException();
@@ -248,21 +255,50 @@ sealed class QuickCheck : IDisposable
         }
     }
 
-    internal static Item Scan(string path, int limit, CancellationToken token)
+    // One isolated analyzer per selection. Never keep a PDF or a worker after the batch.
+    internal sealed class ScanSession : IDisposable
     {
-        var result = new Item { State = 3, Note = "PDF preflight failed" };
-        try {
-            var parts = Run(path,limit,token,false,r => r.ReadToEnd()).Split(new[]{'\n'},2);
-            int state;
-            if (parts.Length == 2 && int.TryParse(parts[0],out state) && state >= 1 && state <= 3) {
-                result.State = state;
-                result.Note = parts[1].Trim();
+        Process process;
+        public void Dispose()
+        {
+            if (process == null) return;
+            try { process.StandardInput.Close(); } catch (IOException) { }
+            process.Dispose();
+            process = null;
+        }
+
+        internal Item Scan(string path, int limit, CancellationToken token)
+        {
+            var result = new Item { State = 3, Note = "PDF preflight failed" };
+            try {
+                token.ThrowIfCancellationRequested();
+                if (process == null) process = Process.Start(new ProcessStartInfo(Render.Iksap,"--quick-batch") {
+                    UseShellExecute = false, CreateNoWindow = true,
+                    RedirectStandardInput = true, RedirectStandardOutput = true
+                });
+                var text = Timed(process,token,delegate {
+                    var request = Encoding.UTF8.GetBytes(limit + "\t" + path + "\n");
+                    var input = process.StandardInput.BaseStream;
+                    input.Write(request,0,request.Length);
+                    input.Flush();
+                    using (var reader = new BinaryReader(process.StandardOutput.BaseStream,Encoding.UTF8,true)) {
+                        int length = reader.ReadInt32();
+                        if (length < 2 || length > 65536) throw new InvalidDataException();
+                        var bytes = reader.ReadBytes(length);
+                        if (bytes.Length != length) throw new EndOfStreamException();
+                        return Encoding.UTF8.GetString(bytes);
+                    }
+                });
+                if (text[0] < '1' || text[0] > '3' || text[1] != '\n') throw new InvalidDataException();
+                result.State = text[0] - '0';
+                result.Note = text.Substring(2).Trim();
                 result.Stamp = Stamp(path);
+            } catch (Exception e) {
+                Dispose();
+                if (e is TimeoutException) result.Note = "Preflight timed out after 90 seconds";
             }
-        } catch (TimeoutException) {
-            result.Note = "Preflight timed out after 90 seconds";
-        } catch (Exception) { }
-        return result;
+            return result;
+        }
     }
 
     public void Dispose()

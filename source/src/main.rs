@@ -13,6 +13,14 @@ use theme::*;
 
 use std::{collections::HashSet, path::PathBuf};
 
+#[derive(Default)]
+struct TableCache {
+    revision: Option<(u64, u32, usize, bool)>,
+    rows: Vec<TableRow>,
+    height: f32,
+    layout: Option<(f32, f32, [f32; 6])>,
+}
+
 struct TableRow {
     group: bool,
     values: [String; 4],
@@ -25,7 +33,7 @@ struct TableRow {
     tint: Option<Color32>,
 }
 
-fn process_colors<'a>(pages: impl Iterator<Item = &'a trimbox::Page>) -> String {
+fn process_colors<'a>(pages: impl Iterator<Item = &'a iksap::Page>) -> String {
     let (mut rgb, mut cmyk) = (false, false);
     for art in pages.filter_map(|page| page.artwork.as_ref().ok()) {
         rgb |= art.checks.colors.contains("RGB");
@@ -63,7 +71,7 @@ fn page_units_ignore_rounding_and_change_both_axes_together() {
     assert_eq!(unit, "px");
 }
 
-fn display_values(page: &trimbox::Page, cells: &[String; 6]) -> [String; 4] {
+fn display_values(page: &iksap::Page, cells: &[String; 6]) -> [String; 4] {
     let ([w, h], unit) = page_dimensions(page.size_mm);
     let size = if page.size_source == "TrimBox" || unit == "px" {
         format!("{w}×{h} {unit}")
@@ -156,6 +164,41 @@ fn dot_color(colors: &Palette, state: usize) -> Color32 {
 fn main() -> eframe::Result {
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
+    if command.as_deref() == Some(std::ffi::OsStr::new("--quick-batch")) {
+        use std::io::{BufRead, Write};
+        let mut out = std::io::stdout().lock();
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            let Some((limit, path)) = line.split_once('\t') else {
+                break;
+            };
+            let Ok(limit @ 1..=2400) = limit.parse::<u32>() else {
+                break;
+            };
+            let path = PathBuf::from(path);
+            if !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+            {
+                break;
+            }
+            let scan = Some(iksap::inspect(&path).map_err(|e| e.to_string()));
+            let file = batch::File { path, scan };
+            let result = format!(
+                "{}\n{}",
+                status(&file, limit),
+                review::quick_note(&file, limit)
+            );
+            if out
+                .write_all(&(result.len() as u32).to_le_bytes())
+                .and_then(|_| out.write_all(result.as_bytes()))
+                .and_then(|_| out.flush())
+                .is_err()
+            {
+                break;
+            }
+        }
+        return Ok(());
+    }
     let detailed = command.as_deref() == Some(std::ffi::OsStr::new("--preview-check"));
     if detailed || command.as_deref() == Some(std::ffi::OsStr::new("--quick-check")) {
         let Some(limit) = args.next().and_then(|v| v.to_str()?.parse::<u32>().ok()) else {
@@ -171,7 +214,7 @@ fn main() -> eframe::Result {
         {
             std::process::exit(2)
         }
-        let scan = Some(trimbox::inspect(&path).map_err(|e| e.to_string()));
+        let scan = Some(iksap::inspect(&path).map_err(|e| e.to_string()));
         let file = batch::File { path, scan };
         if detailed {
             let mut out = std::io::BufWriter::new(std::io::stdout().lock());
@@ -224,7 +267,7 @@ fn main() -> eframe::Result {
             if paths.len() > 0 {
                 batch.add(paths);
             }
-            Ok(Box::new(Studio {
+            Ok(Box::new(Iksap {
                 batch,
                 viewer: viewer::Viewer::default(),
                 window_theme: WindowTheme::default(),
@@ -233,6 +276,7 @@ fn main() -> eframe::Result {
                 threshold: 300,
                 filter: 0,
                 expanded: HashSet::new(),
+                table: TableCache::default(),
 
                 tray: tray::Tray::new(cc),
             }))
@@ -240,7 +284,7 @@ fn main() -> eframe::Result {
     )
 }
 
-struct Studio {
+struct Iksap {
     batch: Batch,
     viewer: viewer::Viewer,
     window_theme: WindowTheme,
@@ -249,11 +293,12 @@ struct Studio {
     threshold: u32,
     filter: usize,
     expanded: HashSet<PathBuf>,
+    table: TableCache,
 
     tray: tray::Tray,
 }
 
-impl eframe::App for Studio {
+impl eframe::App for Iksap {
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         let bg = self.window_theme.sync(ctx, frame);
         let colors = palette(ctx.theme() == Theme::Dark);
@@ -273,6 +318,7 @@ impl eframe::App for Studio {
                 self.footer(ui, w, h);
                 if self.batch.files.is_empty() {
                     self.viewer.clear();
+                    self.table = TableCache::default();
                     self.empty(ui, w, h);
                 } else {
                     self.results(ui, w, h);
@@ -317,7 +363,7 @@ fn flat_action(ui: &mut Ui, r: Rect, id: &str, label: &str, hint: &str) -> bool 
     clicked
 }
 
-impl Studio {
+impl Iksap {
     fn footer(&mut self, ui: &mut Ui, w: f32, h: f32) {
         let colors = palette(ui.visuals().dark_mode);
         let p = ui.painter().clone();
@@ -506,77 +552,90 @@ impl Studio {
         let split = (w * 0.47).max(475.);
         let right = split - 10.;
         let b = &mut self.batch;
-        let mut rows = Vec::new();
-        let mut total_height = 0.;
-        let mut tints = colors.groups.into_iter().cycle();
-        for (i, f) in b.files.iter().enumerate() {
-            let state = status(f, self.threshold);
-            if self.filter != 0 && state != self.filter {
-                continue;
-            }
-            let pages = f.rows();
-            let report = f.scan.as_ref().and_then(|r| r.as_ref().ok());
-            let multi = pages.len() > 1;
-            let tint = if multi { tints.next() } else { None };
-            let values: Vec<_> = pages
-                .iter()
-                .enumerate()
-                .map(|(j, cells)| {
-                    report
-                        .map(|r| display_values(&r.pages[j], cells))
-                        .unwrap_or_default()
-                })
-                .collect();
-            if multi {
-                let mut common = values[0].clone();
-                for page in &values[1..] {
-                    for (field, value) in common.iter_mut().zip(page) {
-                        if field != value {
-                            field.clear();
-                        }
-                    }
-                }
-                if let Some(report) = report.filter(|r| review::missing_profile(r)) {
-                    common[1] = process_colors(report.pages.iter());
-                }
-                rows.push(TableRow {
-                    file: i,
-                    page: 0,
-                    group: true,
-                    state,
-                    cells: pages[0].clone(),
-                    values: common,
-                    top: total_height,
-                    height: 46.,
-                    tint,
-                });
-                total_height += 46.;
-                if !self.expanded.contains(&f.path) {
+        // Keep preflight and text layout out of scroll, hover and zoom frames.
+        let key = (
+            b.revision,
+            self.threshold,
+            self.filter,
+            ui.visuals().dark_mode,
+        );
+        if self.table.revision != Some(key) {
+            let mut rows = Vec::new();
+            let mut total_height = 0.;
+            let mut tints = colors.groups.into_iter().cycle();
+            for (i, f) in b.files.iter().enumerate() {
+                let state = status(f, self.threshold);
+                if self.filter != 0 && state != self.filter {
                     continue;
                 }
+                let report = f.scan.as_ref().and_then(|r| r.as_ref().ok());
+                let multi = report.is_some_and(|r| r.pages.len() > 1);
+                let tint = if multi { tints.next() } else { None };
+                let group_index = rows.len();
+                let expanded = multi && self.expanded.contains(&f.path);
+                let height = if multi { 36. } else { 46. };
+                for (j, cells) in f.rows().enumerate() {
+                    let values = report
+                        .map(|r| display_values(&r.pages[j], &cells))
+                        .unwrap_or_default();
+                    if multi {
+                        if j == 0 {
+                            rows.push(TableRow {
+                                file: i,
+                                page: 0,
+                                group: true,
+                                state,
+                                cells: cells.clone(),
+                                values: values.clone(),
+                                top: total_height,
+                                height: 46.,
+                                tint,
+                            });
+                            total_height += 46.;
+                        } else {
+                            for (common, value) in rows[group_index].values.iter_mut().zip(&values)
+                            {
+                                if common != value {
+                                    common.clear();
+                                }
+                            }
+                        }
+                        if !expanded {
+                            continue;
+                        }
+                    }
+                    let state = if multi {
+                        let r = report.unwrap();
+                        review::page_state(r, &r.pages[j], self.threshold)
+                    } else {
+                        state
+                    };
+                    rows.push(TableRow {
+                        file: i,
+                        page: j,
+                        group: false,
+                        state,
+                        cells,
+                        values,
+                        top: total_height,
+                        height,
+                        tint,
+                    });
+                    total_height += height;
+                }
+                if multi && let Some(r) = report.filter(|r| review::missing_profile(r)) {
+                    rows[group_index].values[1] = process_colors(r.pages.iter());
+                }
             }
-            let height = if multi { 36. } else { 46. };
-            for (j, (cells, values)) in pages.into_iter().zip(values).enumerate() {
-                let state = if multi {
-                    let r = report.unwrap();
-                    review::page_state(r, &r.pages[j], self.threshold)
-                } else {
-                    state
-                };
-                rows.push(TableRow {
-                    file: i,
-                    page: j,
-                    group: false,
-                    state,
-                    cells,
-                    values,
-                    top: total_height,
-                    height,
-                    tint,
-                });
-                total_height += height;
-            }
+            self.table = TableCache {
+                revision: Some(key),
+                rows,
+                height: total_height,
+                layout: None,
+            };
         }
+        let rows = &self.table.rows;
+        let total_height = self.table.height;
         if let Some(first) = rows.first() {
             if !rows
                 .iter()
@@ -592,7 +651,15 @@ impl Studio {
         } else {
             h - 96.
         };
-        let xs = column_edges(&p, &rows, b, x, right);
+        let scale = ui.ctx().pixels_per_point();
+        let xs = match self.table.layout {
+            Some((edge, dpi, xs)) if edge == right && dpi == scale => xs,
+            _ => {
+                let xs = column_edges(&p, rows, b, x, right);
+                self.table.layout = Some((right, scale, xs));
+                xs
+            }
+        };
         if rows.is_empty() {
             p.text(
                 pos2(x + width * 0.5, (y + 24.) * 0.5),
@@ -646,6 +713,7 @@ impl Studio {
                             ui.ctx().request_repaint();
                         }
                         if resp.clicked() && !resp.double_clicked() && entry.group {
+                            self.table.revision = None;
                             if expanded {
                                 self.expanded.remove(&file.path);
                             } else {
@@ -908,14 +976,14 @@ fn mixed_pdf_rows_keep_group_color_and_click_targets() {
     let colors = palette(false);
     let mut batch = Batch::default();
     for (name, count) in [("A.pdf", 2), ("B.pdf", 1), ("C.pdf", 2)] {
-        let mut report = trimbox::inspect("tests/print.pdf").unwrap();
+        let mut report = iksap::inspect("tests/print.pdf").unwrap();
         report.pages.truncate(count);
         batch.files.push(batch::File {
             path: name.into(),
             scan: Some(Ok(report)),
         });
     }
-    let mut studio = Studio {
+    let mut iksap = Iksap {
         batch,
         viewer: viewer::Viewer::default(),
         window_theme: WindowTheme::default(),
@@ -924,10 +992,11 @@ fn mixed_pdf_rows_keep_group_color_and_click_targets() {
         threshold: 300,
         filter: 0,
         expanded: HashSet::new(),
+        table: TableCache::default(),
 
         tray: tray::Tray::default(),
     };
-    let frame = |app: &mut Studio, time, events| {
+    let frame = |app: &mut Iksap, time, events| {
         let input = RawInput {
             screen_rect: Some(rect(0., 0., 1000., 570.)),
             time: Some(time),
@@ -941,8 +1010,8 @@ fn mixed_pdf_rows_keep_group_color_and_click_targets() {
             });
         })
     };
-    studio.batch.files[2].path = "tests/print.pdf/missing.pdf".into();
-    let output = frame(&mut studio, 0., vec![]);
+    iksap.batch.files[2].path = "tests/print.pdf/missing.pdf".into();
+    let output = frame(&mut iksap, 0., vec![]);
     let count_groups = |out: &FullOutput| {
         out.shapes
             .iter()
@@ -950,13 +1019,13 @@ fn mixed_pdf_rows_keep_group_color_and_click_targets() {
             .count()
     };
     assert_eq!(count_groups(&output), 2);
-    studio.filter = 1;
-    assert_eq!(count_groups(&frame(&mut studio, 0.01, vec![])), 0);
-    studio.filter = 0;
-    for file in &studio.batch.files {
-        studio.expanded.insert(file.path.clone());
+    iksap.filter = 1;
+    assert_eq!(count_groups(&frame(&mut iksap, 0.01, vec![])), 0);
+    iksap.filter = 0;
+    for file in &iksap.batch.files {
+        iksap.expanded.insert(file.path.clone());
     }
-    let output = frame(&mut studio, 0.02, vec![]);
+    let output = frame(&mut iksap, 0.02, vec![]);
     let groups: Vec<_> = output
         .shapes
         .iter()
@@ -976,7 +1045,7 @@ fn mixed_pdf_rows_keep_group_color_and_click_targets() {
 
     let last = groups[3].1.left_top() + vec2(50., 8.);
     // Проверяем двойной клик без запуска внешнего приложения.
-    let click = |studio: &mut Studio, pos, time| {
+    let click = |iksap: &mut Iksap, pos, time| {
         for (pressed, time) in [(true, time), (false, time + 0.02)] {
             let event = Event::PointerButton {
                 pos,
@@ -984,18 +1053,18 @@ fn mixed_pdf_rows_keep_group_color_and_click_targets() {
                 pressed,
                 modifiers: Modifiers::NONE,
             };
-            frame(studio, time, vec![Event::PointerMoved(pos), event]);
+            frame(iksap, time, vec![Event::PointerMoved(pos), event]);
         }
     };
-    click(&mut studio, groups[2].1.center(), 0.1);
-    click(&mut studio, last, 0.2);
-    assert_eq!((studio.batch.selected, studio.page), (2, 1));
-    assert!(studio.batch.message.is_empty());
-    click(&mut studio, last, 2.);
-    click(&mut studio, last, 2.1);
-    assert_eq!(studio.batch.message, "Source PDF not found");
+    click(&mut iksap, groups[2].1.center(), 0.1);
+    click(&mut iksap, last, 0.2);
+    assert_eq!((iksap.batch.selected, iksap.page), (2, 1));
+    assert!(iksap.batch.message.is_empty());
+    click(&mut iksap, last, 2.);
+    click(&mut iksap, last, 2.1);
+    assert_eq!(iksap.batch.message, "Source PDF not found");
 
-    let output = frame(&mut studio, 3., vec![]);
+    let output = frame(&mut iksap, 3., vec![]);
     let labels: Vec<_> = output
         .shapes
         .iter()
@@ -1031,18 +1100,19 @@ fn mixed_pdf_rows_keep_group_color_and_click_targets() {
             .iter()
             .any(|label| label.ends_with(" mm") && label.contains('×'))
     );
-    assert_eq!((studio.batch.selected, studio.page), (2, 1));
-    click(&mut studio, pos2(55., 76.), 4.);
-    assert_eq!(count_groups(&frame(&mut studio, 4.1, vec![])), 4);
-    click(&mut studio, pos2(55., 76.), 5.);
-    assert_eq!(count_groups(&frame(&mut studio, 5.1, vec![])), 6);
-    for (i, file) in studio.batch.files.iter_mut().enumerate() {
+    assert_eq!((iksap.batch.selected, iksap.page), (2, 1));
+    click(&mut iksap, pos2(55., 76.), 4.);
+    assert_eq!(count_groups(&frame(&mut iksap, 4.1, vec![])), 4);
+    click(&mut iksap, pos2(55., 76.), 5.);
+    assert_eq!(count_groups(&frame(&mut iksap, 5.1, vec![])), 6);
+    iksap.batch.revision += 1;
+    for (i, file) in iksap.batch.files.iter_mut().enumerate() {
         let report = file.scan.as_mut().unwrap().as_mut().unwrap();
         for page in &mut report.pages {
             page.size_source = "TrimBox";
             page.size_mm = [90., 50.];
             page.bleed_mm = Some([3.; 4]);
-            let mut art = trimbox::Artwork::default();
+            let mut art = iksap::Artwork::default();
             art.checks.painted = true;
             page.artwork = Ok(art);
         }
@@ -1056,16 +1126,16 @@ fn mixed_pdf_rows_keep_group_color_and_click_targets() {
     }
     for (x, filter, visible) in [(281., 1, 0), (303., 3, 3), (325., 2, 3), (347., 0, 6)] {
         let time = f64::from(x);
-        click(&mut studio, pos2(x, 526.), time);
-        assert_eq!(studio.filter, filter);
-        assert_eq!(studio.batch.files.len(), 3);
+        click(&mut iksap, pos2(x, 526.), time);
+        assert_eq!(iksap.filter, filter);
+        assert_eq!(iksap.batch.files.len(), 3);
         assert_eq!(
-            studio.batch.selected,
+            iksap.batch.selected,
             [2, 1, 2, 0][filter],
             "filter {filter}"
         );
         assert_eq!(
-            count_groups(&frame(&mut studio, time + 0.1, vec![])),
+            count_groups(&frame(&mut iksap, time + 0.1, vec![])),
             visible
         );
     }
@@ -1073,7 +1143,7 @@ fn mixed_pdf_rows_keep_group_color_and_click_targets() {
 
 #[test]
 fn missing_values_leave_empty_cells() {
-    let mut report = trimbox::inspect("tests/print.pdf").unwrap();
+    let mut report = iksap::inspect("tests/print.pdf").unwrap();
     report.profiles.clear();
     report.pages[1]
         .artwork

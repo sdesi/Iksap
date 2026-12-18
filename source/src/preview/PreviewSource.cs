@@ -153,7 +153,7 @@ sealed class PreviewSource : IDisposable
 
     Process Helper(string mode)
     {
-        return Process.Start(new ProcessStartInfo(Render.Studio, "--preview-pdf " + mode + " \"" + file + "\"") {
+        return Process.Start(new ProcessStartInfo(Render.Iksap, "--preview-pdf " + mode + " \"" + file + "\"") {
             UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true,
             StandardOutputEncoding = Encoding.UTF8
         });
@@ -161,7 +161,7 @@ sealed class PreviewSource : IDisposable
 
     string ReadLayers()
     {
-        if (String.IsNullOrEmpty(Render.Studio)) return "unknown";
+        if (String.IsNullOrEmpty(Render.Iksap)) return "unknown";
         using (var process = Helper("info")) {
             string type = process.StandardOutput.ReadLine();
             var states = new StringBuilder();

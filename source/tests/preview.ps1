@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
-$assembly = [Reflection.Assembly]::LoadFrom($env:STUDIO_TEST_ASSEMBLY)
+$assembly = [Reflection.Assembly]::LoadFrom($env:IKSAP_TEST_ASSEMBLY)
 $render = $assembly.GetType("Render")
-$render.GetField('Studio','NonPublic,Static').SetValue($null,$env:STUDIO_TEST_PROGRAM)
+$render.GetField('Iksap','NonPublic,Static').SetValue($null,$env:IKSAP_TEST_PROGRAM)
 $read = $render.GetMethod("Read")
 $folder = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString()))).FullName
 function Test-Preview($path, $width, $height, $page = 0, $count = 1) {
@@ -39,11 +39,12 @@ try {
     Test-Preview $indd 72 36 1 2
     $pdf = (Resolve-Path 'tests/print.pdf').Path
     # Тот же дочерний процесс и UTF-8, что и у значков в Проводнике.
-    $scan = $assembly.GetType('QuickCheck').GetMethod('Scan',[Reflection.BindingFlags]'Static,NonPublic')
+    $session = [Activator]::CreateInstance($assembly.GetType('QuickCheck+ScanSession'),$true)
+    $scan = $session.GetType().GetMethod('Scan',[Reflection.BindingFlags]'Instance,NonPublic')
     $copy = Join-Path $folder 'Проверка статуса.PDF'
     [IO.File]::Copy($pdf,$copy)
     $params = [object[]]@($copy.PSObject.BaseObject,200,[Threading.CancellationToken]::None)
-    $result = $scan.Invoke($null,$params)
+    $result = $scan.Invoke($session,$params)
     if ($result.State -ne 3 -or !$result.Stamp -or $result.Note -notmatch 'Page 1 · Unembedded fonts' -or
         $result.Note -notmatch 'Min. PPI · 200') { throw 'Incorrect Explorer PDF status or tooltip' }
     $readChecks = $assembly.GetType('PdfChecks').GetMethod('Read',[Reflection.BindingFlags]'Static,NonPublic')
@@ -65,10 +66,13 @@ try {
     [IO.File]::WriteAllText($copy,'not a PDF')
     $invalid = $readChecks.Invoke($null,$params)
     if (!$invalid.Error -or $invalid.Pages.Count) { throw 'Broken PDF has a successful report' }
-    $broken = $scan.Invoke($null,$params)
+    $broken = $scan.Invoke($session,$params)
     if ($broken.State -ne 3 -or $broken.Note -notmatch 'PDF preflight failed' -or
         $broken.Stamp -eq $result.Stamp) { throw 'Invalid or stale Explorer PDF status' }
     Test-Preview $pdf 2400 1527 0 2
+    $again = $scan.Invoke($session,[object[]]@($pdf,300,[Threading.CancellationToken]::None))
+    if ($again.Note -notmatch 'Min. PPI · 300' -or $again.Note -notmatch 'Unembedded fonts') { throw 'Batch stopped after bad PDF' }
+    $session.Dispose()
     Test-Preview $pdf 1527 2400 1 2
     # Две монтажные области и красный слой поверх зелёного фона.
     $content="0 1 0 rg 0 0 100 100 re f /OC /Red BDC 1 0 0 rg 0 0 100 100 re f EMC"
@@ -119,7 +123,7 @@ try {
         $null = $ctor.Invoke([object[]]@([IO.MemoryStream]::new($header)))
         throw 'Missing ink data accepted as a valid sample'
     } catch { if ($_.Exception.GetBaseException() -isnot [IO.EndOfStreamException]) { throw } }
-    if (Test-Path -LiteralPath "$env:LOCALAPPDATA\TrimBox\MuPDF\1.28.5\mutool.exe") {
+    if ((Test-Path -LiteralPath "$env:LOCALAPPDATA\Iksap\MuPDF\1.28.5\mutool.exe") -or (Test-Path -LiteralPath "$env:LOCALAPPDATA\TrimBox\MuPDF\1.28.5\mutool.exe")) {
         $readMap = $mapType.GetMethod('Read',[Reflection.BindingFlags]'NonPublic,Static')
         $mixed = Join-Path $folder 'mixed.pdf'
         $blocks = '1 0 0 rg 0 0 50 100 re f 0 0 0 1 k 50 0 50 100 re f'
@@ -155,9 +159,9 @@ try {
         if ($list.Move(-1) -ne $indd -or $list.Move(1) -ne $file) { throw 'File navigation failed' }
     } finally { $list.Dispose() }
     # Этикетка из tools/ai-lab содержит только AIPrivateData и пустую страницу PDF.
-    if ($env:TRIMBOX_TEST_AI) {
+    if ($env:IKSAP_TEST_AI) {
         $label = Join-Path $folder 'Этикетка 1.ai'
-        [IO.File]::Copy($env:TRIMBOX_TEST_AI, $label)
+        [IO.File]::Copy($env:IKSAP_TEST_AI, $label)
         $before = (Get-FileHash -LiteralPath $label).Hash
         $src = [Activator]::CreateInstance($type,[object[]]@($label.PSObject.BaseObject))
         try {
@@ -177,10 +181,10 @@ try {
         if ((Get-FileHash -LiteralPath $label).Hash -ne $before) { throw 'AI file changed' }
     }
     # Штатный пятистраничный образец InDesign 2025 без доступа к его миниатюрам.
-    if ($env:TRIMBOX_TEST_INDD) {
+    if ($env:IKSAP_TEST_INDD) {
         $book = Join-Path $folder 'Без миниатюр.indd'
         $latin = [Text.Encoding]::GetEncoding(28591)
-        $data = $latin.GetString([IO.File]::ReadAllBytes($env:TRIMBOX_TEST_INDD))
+        $data = $latin.GetString([IO.File]::ReadAllBytes($env:IKSAP_TEST_INDD))
         $data = $data.Replace('PageInfo','TestInfo').Replace('Thumbnails','TestImages')
         [IO.File]::WriteAllBytes($book, $latin.GetBytes($data))
         $before = (Get-FileHash -LiteralPath $book).Hash

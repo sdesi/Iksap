@@ -3,7 +3,7 @@ param([string]$Cli = "$PSScriptRoot\..\..\source\target\ai-lab\vectorcraft-cli.e
 $ErrorActionPreference = 'Stop'
 $hash = '251832107D423D7A1E3717E429C278107EBCB9204DB0BC1C526C28FA1217B283'
 if ((Get-FileHash -LiteralPath $Cli).Hash -ne $hash) { throw 'Unexpected VectorCraft CLI checksum' }
-$dir = Join-Path $env:LOCALAPPDATA 'TrimBox\VectorCraft\0.26.0'
+$dir = Join-Path $env:LOCALAPPDATA 'Iksap\VectorCraft\0.26.0'
 $null = New-Item -ItemType Directory -Path $dir -Force
 $target = Join-Path $dir 'vectorcraft-cli.exe'
 if (!(Test-Path -LiteralPath $target)) {

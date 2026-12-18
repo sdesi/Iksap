@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, TryRecvError},
 };
-use trimbox::Report;
+use iksap::Report;
 
 pub type Scan = Result<Report, String>;
 
@@ -111,16 +111,17 @@ impl File {
     pub fn name(&self) -> String {
         self.path.file_name().unwrap_or_default().to_string_lossy().into_owned()
     }
-    pub fn rows(&self) -> Vec<[String; 6]> {
-        let single = |s: String| {
-            vec![[s, String::new(), String::new(), String::new(), String::new(), String::new()]]
+    pub fn rows(&self) -> impl Iterator<Item = [String; 6]> + '_ {
+        let (message, report) = match &self.scan {
+            None => (Some("Queued".into()), None),
+            Some(Err(e)) => (Some(format!("Error — {e}")), None),
+            Some(Ok(r)) => (None, Some(r)),
         };
-        let report = match &self.scan {
-            None => return single("Queued".into()),
-            Some(Err(e)) => return single(format!("Error — {e}")),
-            Some(Ok(r)) => r,
-        };
-        Self::checked_rows(report).collect()
+        message.into_iter().map(|message| {
+            let mut cells: [String; 6] = Default::default();
+            cells[0] = message;
+            cells
+        }).chain(report.into_iter().flat_map(Self::checked_rows))
     }
 
     pub fn checked_rows(report: &Report) -> impl Iterator<Item = [String; 6]> + '_ {
@@ -173,9 +174,10 @@ pub const HEAD: [&str; 7] =
 #[derive(Default)]
 pub struct Batch {
     pub files: Vec<File>,
+    pub revision: u64,
     pub selected: usize,
     pub message: String,
-    active: Option<(PathBuf, Receiver<Scan>)>,
+    active: Option<Receiver<(usize, Scan)>>,
     folders: Vec<PathBuf>,
     search: Option<Receiver<(Vec<PathBuf>, usize)>>,
     export: Option<(PathBuf, PathBuf)>,
@@ -206,6 +208,7 @@ impl Batch {
             }
         }
         if self.files.len() > before {
+            self.revision += 1;
             self.selected = before;
         } else if !self.searching() {
             self.message = "No new PDFs".into();
@@ -252,6 +255,8 @@ impl Batch {
         }
     }
     pub fn refresh(&mut self) {
+        self.active = None;
+        self.revision += 1;
         for file in &mut self.files {
             file.scan = None;
         }
@@ -259,14 +264,18 @@ impl Batch {
     }
     pub fn remove(&mut self) {
         if self.selected < self.files.len() {
+            self.active = None;
+            self.revision += 1;
             self.files.remove(self.selected);
             self.selected = self.selected.min(self.files.len().saturating_sub(1));
         }
         self.message.clear();
     }
     pub fn clear(&mut self) {
+        self.active = None;
         self.folders.clear();
         self.search = None;
+        self.revision += 1;
         self.files.clear();
         self.selected = 0;
         self.message.clear();
@@ -328,20 +337,22 @@ impl Batch {
             };
             self.saving = None;
         }
-        if let Some((path, rx)) = &self.active {
-            let scan = match rx.try_recv() {
-                Ok(r) => r,
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => Err("Preflight interrupted".into()),
-            };
-            if let Some(f) = self.files.iter_mut().find(|f| &f.path == path) {
-                f.scan = Some(scan);
+        if let Some(rx) = &self.active {
+            loop {
+                match rx.try_recv() {
+                    Ok((i, scan)) => {
+                        self.files[i].scan = Some(scan);
+                        self.revision += 1;
+                    }
+                    Err(TryRecvError::Empty) => return,
+                    Err(TryRecvError::Disconnected) => break,
+                }
             }
             self.active = None;
         }
         if let Some((source, output)) = self.export.take() {
             self.saving =
-                Some(background(ctx, move || match trimbox::trim_copy(&source, &output) {
+                Some(background(ctx, move || match iksap::trim_copy(&source, &output) {
                     Ok(r) if r.skipped > 0 => format!(
                         "Saved · Pages without TrimBox — {} · {}",
                         r.skipped,
@@ -352,10 +363,24 @@ impl Batch {
                 }));
             return;
         }
-        if let Some(file) = self.files.iter().find(|f| f.scan.is_none()) {
-            let path = file.path.clone();
-            let rx = background(ctx, move || trimbox::inspect(path).map_err(|e| e.to_string()));
-            self.active = Some((file.path.clone(), rx));
+        // Check a short run without waiting for a UI frame between files.
+        let jobs: Vec<_> = self.files.iter().enumerate()
+            .filter(|(_, file)| file.scan.is_none()).take(32)
+            .map(|(i, file)| (i, file.path.clone())).collect();
+        if !jobs.is_empty() {
+            let (tx, rx) = mpsc::sync_channel(8);
+            self.active = Some(rx);
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                for (i, path) in jobs {
+                    let scan = std::panic::catch_unwind(|| iksap::inspect(&path).map_err(|e| e.to_string()))
+                        .unwrap_or_else(|_| Err("Preflight interrupted".into()));
+                    if tx.send((i, scan)).is_err() { return; }
+                    ctx.request_repaint();
+                }
+                drop(tx);
+                ctx.request_repaint();
+            });
         }
     }
 }
@@ -365,6 +390,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scan_queue_continues_without_frames_and_discards_removed_rows() {
+        let ctx = Context::default();
+        let mut batch = Batch::default();
+        batch.add(["tests/print.pdf".into(), "tests/missing.pdf".into()]);
+        let _ = ctx.run(Default::default(), |ctx| batch.update(ctx));
+        let rx = batch.active.as_ref().unwrap();
+        let timeout = std::time::Duration::from_secs(5);
+        assert!(rx.recv_timeout(timeout).unwrap().1.is_ok());
+        assert!(rx.recv_timeout(timeout).unwrap().1.is_err());
+        batch.refresh();
+        let _ = ctx.run(Default::default(), |ctx| batch.update(ctx));
+        batch.selected = 0;
+        batch.remove();
+        assert!(batch.active.is_none());
+        assert!(batch.files[0].scan.is_none());
+    }
+
+    #[test]
     fn drop_mixed_paths_and_export_while_scanning() {
         use eframe::egui::{DroppedFile, RawInput};
         use std::{
@@ -372,7 +415,7 @@ mod tests {
             time::{Duration, Instant},
         };
 
-        let dir = std::env::temp_dir().join(format!("trimbox-drop-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("iksap-drop-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let folder = dir.join("Заказ 123");
         let nested = folder.join("Внутри/Печать");
@@ -401,7 +444,7 @@ mod tests {
         assert_eq!(batch.files[0].path, file);
         assert!(batch.files.iter().all(|f| matches!(f.scan, Some(Ok(_)))));
         assert!(batch.message.contains("Pages without TrimBox — 1"));
-        assert_eq!(trimbox::inspect(copy).unwrap().pages.len(), 2);
+        assert_eq!(iksap::inspect(copy).unwrap().pages.len(), 2);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -411,8 +454,8 @@ mod tests {
         let mut batch = Batch::default();
         batch.add([path.clone(), path.clone(), PathBuf::from("Cargo.toml")]);
         assert_eq!(batch.files.len(), 1);
-        batch.files[0].scan = Some(Ok(trimbox::inspect(&path).unwrap()));
-        let rows = batch.files[0].rows();
+        batch.files[0].scan = Some(Ok(iksap::inspect(&path).unwrap()));
+        let rows: Vec<_> = batch.files[0].rows().collect();
         assert_eq!(&rows[0][1], "90 × 50 (TrimBox)");
         assert_eq!(&rows[0][2], "3");
         assert_eq!(&rows[0][4], "150–300");

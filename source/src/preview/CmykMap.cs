@@ -59,8 +59,7 @@ sealed class CmykMap
 
     internal static CmykMap Read(string file, int page, string layers, CancellationToken token)
     {
-        var program = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "TrimBox","MuPDF","1.28.5","mutool.exe");
+        var program = CraftEngine.ToolPath("MuPDF","1.28.5","mutool.exe");
         CraftEngine.CheckProgram(program,Digest);
         var args = new StringBuilder("draw -q -F pam -c cmyk -M 1 -A 0 -w ");
         args.Append(Edge).Append(" -h ").Append(Edge);

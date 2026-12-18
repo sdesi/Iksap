@@ -32,7 +32,7 @@ sealed class AiEngine : CraftEngine
             opened = Import(file);
         } catch (InvalidDataException ex) {
             if (!ex.Message.Contains("Zstandard")) throw;
-            // Только после ошибки распаковки. Studio проверяет блок и возвращает копию.
+            // Только после ошибки распаковки. Iksap проверяет блок и возвращает копию.
             var path = Path.Combine(folder,"retry.ai");
             using (var helper = prepareCopy())
             using (var output = File.Create(path)) {

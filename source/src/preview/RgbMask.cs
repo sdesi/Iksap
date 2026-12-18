@@ -89,7 +89,7 @@ pix.saveAsPNG(scriptArgs[3]);";
 
     public static RgbMask Read(string program,string file,int page,string layers,CancellationToken token)
     {
-        var script = Path.Combine(Path.GetTempPath(),"TrimBox-"+Guid.NewGuid().ToString("N")+".js");
+        var script = Path.Combine(Path.GetTempPath(),"Iksap-"+Guid.NewGuid().ToString("N")+".js");
         var output = script+".png";
         try {
             File.WriteAllText(script,Script);

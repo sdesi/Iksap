@@ -64,7 +64,7 @@ mod tests {
 
     #[test]
     fn trim_preserves_artwork_unmarked_pages_and_existing_files() {
-        let dir = std::env::temp_dir().join(format!("trimbox-copy-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("iksap-copy-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let input = dir.join("Оригинал.pdf");
         let output = dir.join("Копия.pdf");
@@ -97,7 +97,7 @@ mod tests {
 
     #[test]
     fn trim_rotated_page_and_reject_missing_or_empty_boxes() {
-        let dir = std::env::temp_dir().join(format!("trimbox-rotate-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("iksap-rotate-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let input = dir.join("in.pdf");
         let output = dir.join("out.pdf");
