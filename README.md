@@ -1,12 +1,23 @@
 # TrimBox Studio
 
-Локальная проверка PDF перед печатью. Для разработки открой в VS Code всю папку **PrePress**. Исходники на Rust лежат в `source`.
+Локальная проверка PDF перед печатью. Для разработки открой в VS Code всю папку **PrePress**. Исходники на Rust лежат в `source`. [Руководство по проверкам и быстрому просмотру](source/README.md).
+
+Нажми «Minimize to tray» и выдели PDF в Проводнике. Когда проверка закончится, фон и рамка выделения каждого PDF покажут его статус. Наведи мышь на выделенный файл для просмотра замечаний. «Quick Preflight» отключается через правую кнопку на значке трея. Для просмотра файла по пробелу выдели один файл.
+
+Модуль трея и просмотра в `source/src/preview` собирается через `source/build.rs` системным компилятором .NET Framework x64 и встраивается в Studio. На время работы модуль запускается из `%LOCALAPPDATA%\TrimBox\Preview`. Для сборки нужны WPF, UI Automation и метаданные WinRT Windows 10/11.
+
+Для просмотра INDD и INDT со слоями используется консольный модуль из [DesignCraft 0.22.0 для Windows x64 portable](https://github.com/storytold/designcraft/releases/tag/v0.22.0). Для установки на другом компьютере извлеки `designcraft-cli.exe` из архива и выполни в корне проекта `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tools/Install-InDesignPreview.ps1 -Cli "путь к designcraft-cli.exe"`. Скрипт проверяет SHA-256 и сохраняет файл в `%LOCALAPPDATA%\TrimBox\DesignCraft\0.22.0`. Установка общая для автосборки и релиза, в Git модуль не входит. Для AI см. [инструкцию VectorCraft](tools/ai-lab/README.md).
+
+Интеграционный тест INDD включается переменной окружения `TRIMBOX_TEST_INDD` с полным путём к штатному `Presets\WhatsNewOnboarding\SampleExport2Express.indd` из InDesign 2025. Тест исключает XMP-миниатюры на временной копии, проверяет пять страниц, видимость слоя, масштаб и неизменность файла.
+
+Для пипетки PDF на другом компьютере извлеки `mutool.exe` и `COPYING.txt` из [MuPDF 1.28.5 для Windows](https://github.com/ArtifexSoftware/mupdf-downloads/releases/download/1.28.5/mupdf-1.28.5-windows.zip) в одну папку. Выполни из корня проекта `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tools/Install-CmykPreview.ps1 -Folder "путь к папке"`. Скрипт проверит SHA-256 и скопирует оба файла в `%LOCALAPPDATA%\TrimBox\MuPDF\1.28.5`. Модуль устанавливается отдельно для текущего пользователя. Без него пипетка показывает приближённые значения с пометкой «RGB estimate».
 
 ## Разработка с автоперезапуском
 
 1. Один раз нажми **Ctrl+Shift+B** в VS Code или открой [Studio-Dev.cmd](Studio-Dev.cmd) в Проводнике.
 2. Оставь окно программы и терминал открытыми. Сохрани изменения в коде. После успешной сборки окно Studio перезапустится само. Если сборка не удалась, старое окно останется открытым. Ошибка появится в терминале. Сохрани исправление для повторной попытки.
-3. Чтобы остановить режим, закрой окно Studio крестиком или нажми **Ctrl+C** в терминале задачи.
+3. Если Studio в трее, повторный запуск **Ctrl+Shift+B** возвращает окно. Вторая автосборка при этом не запускается.
+4. Чтобы остановить режим, закрой окно Studio крестиком или нажми **Ctrl+C** в терминале задачи.
 
 При перезапуске список PDF, выделение и настройки окна сбрасываются. Исходные PDF не меняются. Для проверки можно снова перетащить в окно [Example.pdf](Example.pdf).
 

@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Артборды и слои AI · TrimBox Studio</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;padding:32px 5%;max-width:1320px;font:16px/1.5 "IBM Plex Sans","Segoe UI",sans-serif;color:#202225;background:#f7f7f8}
+small{font-size:13px;font-weight:600;letter-spacing:1px;color:#664331}
+small:before{content:"";display:inline-block;width:12px;height:12px;margin-right:8px;background:#e8550b}
+h1{font-size:clamp(24px,3vw,36px);line-height:1.15;letter-spacing:-.7px;margin:12px 0}
+p{margin:8px 0 16px;color:#565961}
+nav{display:flex;flex-wrap:wrap;gap:6px;padding:12px 0}
+button,select{font:inherit;font-weight:500;cursor:pointer;padding:7px 14px;background:white;border:1px solid #d5d6d9;border-radius:6px;color:inherit}
+button[aria-pressed=true]{background:#252729;border-color:#252729;color:white}
+button:hover,select:hover{border-color:#e8550b}
+main{display:grid;grid-template-columns:1fr 290px;border:1px solid #dcdde0;border-radius:10px;overflow:hidden;background:white}
+section{display:grid;place-items:center;min-width:0;background:#e9eaed;padding:20px}
+img{display:block;max-width:100%;max-height:56vh;box-shadow:0 2px 6px #0001}
+aside{padding:22px}
+h2{font-size:19px;margin:0 0 14px}
+h3{font-size:14px;color:#565961;margin:16px 0 6px}
+label{display:flex;gap:8px;align-items:center;padding:5px 0;cursor:pointer}
+input{accent-color:#e8550b;height:17px;width:17px}
+select{max-width:100%;width:100%}
+aside p,footer{font-size:14px;color:#565961}
+footer{padding-top:18px}
+a{color:#a03909;text-underline-offset:3px}
+@media(max-width:740px){main{grid-template-columns:1fr}section{min-height:250px}img{max-height:42vh}body{padding:20px 4%}}
+</style>
+<small>TRIMBOX STUDIO　 /　 ЭКСПЕРИМЕНТ 01</small>
+<h1>Артборды и слои Illustrator</h1>
+<p>Выбери образец и переключи слои. Каждый вариант заранее отрисован локально в VectorCraft 0.26.0 без запуска Adobe.</p>
+<nav id="tabs" aria-label="Образцы"></nav>
+<main>
+<section><a id="open" target="_blank" rel="noopener" title="Открыть в полном размере"><img id="picture" alt=""></a></section>
+<aside>
+<h2 id="heading"></h2>
+<label for="board">Монтажная область</label>
+<select id="board"></select>
+<div id="layers"></div>
+<p id="note"></p>
+<a href="zoom.png" id="large" target="_blank" rel="noopener">Лицевая сторона · 1920 × 1260</a>
+</aside>
+</main>
+<footer>← → Переключение артбордов　 ·　 Нажми на макет, чтобы открыть его в полном размере<br>
+<a href="templates.csv">Результаты по шаблонам Illustrator (CSV)</a>　 ·　 <a href="label.svg">Векторные объекты этикетки (SVG)</a></footer>
+<script>
+const $=id=>document.getElementById(id);
+const samples=[
+ ['Этикетка','Контрольный AI',['Лицевая сторона','Оборот'],[['Текст',true],['Вырубка',false]],
+  'В файле одна пустая PDF-страница. Обе стороны, текст и скрытый контур прочитаны из внутренних данных AI.',
+  (i,t,c)=>'label-'+i+'-'+((t?0:2)+(c?1:0))+'.png'],
+ ['Коробки','Boxes.ait',['Pizza Box','Shoe Box','Software Box'],[['Вырубка · die line',true]],
+  'Шаблон Illustrator. Для чтения копии изменён размер окна Zstandard. При выключенной вырубке остаётся пустой лист.',
+  (i,c)=>'box-'+i+'-'+(c?'on':'off')+'.png'],
+ ['Стрелки','Arrowheads.ai',['Artboard 1'],[['Инструкция · Layer 5',true]],
+  'Исходный AI без PDF-совместимости. Отключение верхнего слоя скрывает инструкцию. Вместо Myriad Pro движок использовал Source Sans 3.',
+  (i,c)=>'arrows-'+(c?'on':'off')+'.png'],
+ ['Логотип','Combine_artwork.ait',['Начальные фигуры','Сборка','Логотип'],[],
+  'Три артборда извлечены из внутренних потоков шаблона. PDF-графика и миниатюры в копию не включены. Движок сообщил о замене шрифта и неподдерживаемой кисти.',
+  i=>'logo-'+i+'.png']
+];
+let active=0;
+function draw(){
+ const i=$('board').selectedIndex, s=samples[active];
+ const png=s[5](i,...Array.from($('layers').querySelectorAll('input'),c=>c.checked));
+ $('open').href=$('picture').src=png;
+ $('picture').alt=s[1]+' · '+s[2][i];
+}
+function choose(n){
+ active=n;
+ const s=samples[n];
+ Array.from($('tabs').children).forEach((b,i)=>b.setAttribute('aria-pressed',String(n===i)));
+ $('heading').textContent=s[1];
+ $('board').replaceChildren(...s[2].map((name,i)=>new Option((i+1)+' · '+name,i)));
+ $('layers').replaceChildren();
+ if(s[3].length){
+   const h=document.createElement('h3'); h.textContent='Слои'; $('layers').append(h);
+ }
+ s[3].forEach(([name,visible])=>{
+  const l=document.createElement('label'),c=document.createElement('input');
+  c.type='checkbox'; c.checked=visible; c.onchange=draw;l.append(c,name);$('layers').append(l);
+ });
+ $('note').textContent=s[4]; $('large').hidden=n!==0; draw();
+}
+samples.forEach((s,n)=>{const b=document.createElement('button');b.textContent=s[0];b.onclick=()=>choose(n);$('tabs').append(b)});
+$('board').onchange=draw;
+document.addEventListener('keydown',e=>{
+ if(!['ArrowLeft','ArrowRight'].includes(e.key)||e.altKey||e.ctrlKey)return;
+ e.preventDefault();const b=$('board');b.selectedIndex=Math.min(b.options.length-1,Math.max(0,b.selectedIndex+(e.key==='ArrowRight'?1:-1)));draw();
+});
+choose(0);
+</script>
+</html>

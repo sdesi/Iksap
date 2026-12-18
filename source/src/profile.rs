@@ -19,9 +19,9 @@ pub fn names(doc: &Document) -> Result<Vec<String>> {
                 .get_plain_content_with_limit(16 << 20)
                 .ok()
                 .and_then(|bytes| description(&bytes))
-                .unwrap_or_else(|| "ICC не распознан".into())
+                .unwrap_or_else(|| "Unrecognized ICC".into())
         } else {
-            "нет встроенного ICC".into()
+            "No embedded ICC".into()
         };
         names.push(match label {
             Some(id) if id != name && !id.is_empty() => format!("{name} ({id})"),

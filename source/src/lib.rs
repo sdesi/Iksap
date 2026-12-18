@@ -1,5 +1,10 @@
 mod artwork;
+mod preflight;
 mod profile;
+mod trim;
+
+pub use trim::{TrimResult, trim_copy};
+pub use preflight::Checks;
 
 use lopdf::{Document, Object};
 use std::path::Path;
@@ -14,21 +19,40 @@ pub struct Report {
 pub struct Page {
     pub size_mm: [f64; 2],
     pub size_source: &'static str,
+    pub boxes: Vec<PageBox>,
     /// Left, top, right, bottom in displayed orientation.
     pub bleed_mm: Option<[f64; 4]>,
     pub artwork: Result<Artwork>,
+}
+
+pub struct PageBox {
+    pub name: &'static str,
+    /// Left, top, right, bottom relative to the rendered, rotated page.
+    pub edges: [f64; 4],
+}
+
+fn displayed_box(bounds: [f64; 4], viewport: [f64; 4], turns: usize) -> [f64; 4] {
+    let [l, b, r, t] = viewport;
+    let [x0, y0, x1, y1] = bounds;
+    let mut edges = [(x0-l)/(r-l), (t-y1)/(t-b), (x1-l)/(r-l), (t-y0)/(t-b)];
+    for _ in 0..turns {
+        let [left, top, right, bottom] = edges;
+        edges = [1. - bottom, left, 1. - top, right];
+    }
+    edges
 }
 
 #[derive(Default)]
 pub struct Artwork {
     pub ppi: Option<(f64, f64)>,
     pub live_text: bool,
+    pub checks: Checks,
 }
 
 pub fn inspect(path: impl AsRef<Path>) -> Result<Report> {
     let doc = Document::load(path)?;
     if doc.is_encrypted() {
-        return Err("нужен пароль".into());
+        return Err("Password required".into());
     }
     let mut pages = Vec::new();
     for id in doc.page_iter() {
@@ -36,7 +60,7 @@ pub fn inspect(path: impl AsRef<Path>) -> Result<Report> {
         let mut attrs = vec![page];
         while let Ok(parent) = attrs.last().unwrap().get_deref(b"Parent", &doc) {
             if attrs.len() >= 64 {
-                return Err("слишком глубокое дерево страниц".into());
+                return Err("Page tree too deep".into());
             }
             attrs.push(parent.as_dict()?);
         }
@@ -44,7 +68,7 @@ pub fn inspect(path: impl AsRef<Path>) -> Result<Report> {
         let unit = page.get_deref(b"UserUnit", &doc).map_or(Ok(1.), Object::as_float_f64)?;
         let angle = inherited(b"Rotate").map(Object::as_i64).transpose()?.unwrap_or(0);
         if unit <= 0. || angle % 90 != 0 {
-            return Err("некорректный масштаб или поворот страницы".into());
+            return Err("Invalid page scale or rotation".into());
         }
         let turns = (angle.rem_euclid(360) / 90) as usize;
         let size_source = if page.has(b"TrimBox") {
@@ -56,7 +80,7 @@ pub fn inspect(path: impl AsRef<Path>) -> Result<Report> {
         };
         let mm = unit * 25.4 / 72.;
         let [l, b, r, t] =
-            rect(inherited(size_source.as_bytes()).ok_or("нет размера страницы")?, mm)?;
+            rect(inherited(size_source.as_bytes()).ok_or("Missing page size")?, mm)?;
         let mut size_mm = [r - l, t - b];
         if turns % 2 == 1 {
             size_mm.swap(0, 1);
@@ -70,22 +94,64 @@ pub fn inspect(path: impl AsRef<Path>) -> Result<Report> {
             None
         };
         let resources = inherited(b"Resources").and_then(|o| o.as_dict().ok());
+        // CropBox and MediaBox can be inherited. Production boxes must be explicit.
+        let get_box = |name: &str| {
+            let obj = match name {
+                "MediaBox" | "CropBox" => inherited(name.as_bytes()),
+                _ => page.get_deref(name.as_bytes(), &doc).ok(),
+            }?;
+            rect(obj, mm).ok()
+        };
+        let mut boxes = Vec::new();
+        if let Some(media) = get_box("MediaBox") {
+            let crop = get_box("CropBox").unwrap_or(media);
+            let viewport = [
+                media[0].max(crop[0]), media[1].max(crop[1]),
+                media[2].min(crop[2]), media[3].min(crop[3]),
+            ];
+            if viewport[2] > viewport[0] && viewport[3] > viewport[1] {
+                for name in ["MediaBox", "CropBox", "ArtBox", "BleedBox", "TrimBox"] {
+                    if let Some(bounds) = get_box(name) {
+                        let edges = displayed_box(bounds, viewport, turns);
+                        if edges.iter().all(|n| n.is_finite()) {
+                            boxes.push(PageBox { name, edges });
+                        }
+                    }
+                }
+            }
+        }
         pages.push(Page {
             size_mm,
             size_source,
+            boxes,
             bleed_mm,
             artwork: artwork::scan(&doc, id, resources, unit),
         });
     }
     if pages.is_empty() {
-        return Err("нет страниц".into());
+        return Err("No pages".into());
     }
     Ok(Report { profiles: profile::names(&doc)?, pages })
 }
 
+#[test]
+fn page_boxes_with_offset_crop_and_rotation() {
+    let crop = [10., 20., 210., 120.];
+    let trim = [30., 50., 170., 110.];
+    for (turns, expected) in [
+        [0.1, 0.1, 0.8, 0.7],
+        [0.3, 0.1, 0.9, 0.8],
+        [0.2, 0.3, 0.9, 0.9],
+        [0.1, 0.2, 0.7, 0.9],
+    ].into_iter().enumerate() {
+        let actual = displayed_box(trim, crop, turns);
+        assert!(actual.into_iter().zip(expected).all(|(a,b)| (a-b).abs() < 1e-8));
+    }
+}
+
 fn rect(obj: &Object, mm: f64) -> Result<[f64; 4]> {
     let [a, b, c, d] = obj.as_array()?.as_slice() else {
-        return Err("некорректная рамка".into());
+        return Err("Invalid page box".into());
     };
     let (a, b, c, d) = (a.as_float_f64()?, b.as_float_f64()?, c.as_float_f64()?, d.as_float_f64()?);
     Ok([a.min(c), b.min(d), a.max(c), b.max(d)].map(|n| n * mm))

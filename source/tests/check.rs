@@ -21,6 +21,8 @@ fn same_image_in_a_form_at_two_scales() {
     let art = report.pages[0].artwork.as_ref().unwrap();
     assert_eq!(art.ppi, Some((150., 300.)));
     assert!(art.live_text);
+    assert!(art.checks.colors.contains("RGB"));
+    assert!(art.checks.missing_fonts.contains("Helvetica"));
 }
 
 #[test]
@@ -33,6 +35,8 @@ fn rotated_page_with_unused_font_and_no_trim() {
     let art = page.artwork.as_ref().unwrap();
     assert!(!art.live_text);
     assert!(art.ppi.is_none());
+    assert!(art.checks.missing_fonts.is_empty());
+    assert!(!art.checks.colors.contains("RGB"));
 }
 
 #[test]

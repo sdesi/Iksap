@@ -14,7 +14,7 @@ fn main() -> ExitCode {
             && io::stdout().is_terminal()
             && unsafe { GetConsoleProcessList(&mut id, 1) } == 1
         {
-            println!("\nНажми Enter, чтобы закрыть окно.");
+            println!("\nPress Enter to close");
             let _ = io::stdin().read_line(&mut String::new());
         }
     }
@@ -25,7 +25,7 @@ fn run() -> ExitCode {
     let paths = env::args_os().skip(1);
     if paths.len() == 0 {
         eprintln!(
-            "TrimBox  ·  Перетащи один или несколько PDF на значок программы.\nКоманда для терминала — trimbox файл.pdf [ещё.pdf …]"
+            "Usage: trimbox file.pdf [more.pdf …]"
         );
         return ExitCode::from(2);
     }
@@ -35,21 +35,21 @@ fn run() -> ExitCode {
         let report = match trimbox::inspect(&path) {
             Ok(report) => report,
             Err(e) => {
-                println!("  Ошибка чтения — {e}");
+                println!("  Read error — {e}");
                 status = ExitCode::FAILURE;
                 continue;
             }
         };
         let profiles = report.profiles.join(", ");
-        println!("  Output Intent — {}", if profiles.is_empty() { "не указан" } else { &profiles });
+        println!("  Output Intent — {}", if profiles.is_empty() { "not specified" } else { &profiles });
         for (i, page) in report.pages.iter().enumerate() {
             let [w, h] = page.size_mm;
             let bleed = match page.bleed_mm {
-                Some([l, t, r, b]) => format!("{l:.2}/{t:.2}/{r:.2}/{b:.2} мм"),
-                None => "неизвестны".into(),
+                Some([l, t, r, b]) => format!("{l:.2}/{t:.2}/{r:.2}/{b:.2} mm"),
+                None => "unknown".into(),
             };
             print!(
-                "  Стр. {}  {w:.2} × {h:.2} мм ({})  ·  Вылеты (Л/В/П/Н) {bleed}",
+                "  Page {}  {w:.2} × {h:.2} mm ({})  ·  Bleed (L/T/R/B) {bleed}",
                 i + 1,
                 page.size_source
             );
@@ -58,13 +58,13 @@ fn run() -> ExitCode {
                     let images = match art.ppi {
                         Some((min, max)) if min.round() == max.round() => format!("{min:.0} PPI"),
                         Some((min, max)) => format!("{min:.0}–{max:.0} PPI"),
-                        None => "растр не найден".into(),
+                        None => "no raster images".into(),
                     };
-                    let text = if art.live_text { "есть" } else { "не найден" };
-                    println!("  ·  {images}  ·  Живой текст {text}");
+                    let text = if art.live_text { "present" } else { "not found" };
+                    println!("  ·  {images}  ·  Live text {text}");
                 }
                 Err(e) => {
-                    println!("  ·  Не удалось проверить растр и текст — {e}");
+                    println!("  ·  Cannot check images or text — {e}");
                     status = ExitCode::FAILURE;
                 }
             }

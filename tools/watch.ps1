@@ -12,13 +12,36 @@ function Get-StudioInputs {
     }) -join "`n"
 }
 
+function Send-StudioSignal([System.Diagnostics.Process]$process, [string]$action) {
+    $signal = $null
+    if (![Threading.EventWaitHandle]::TryOpenExisting("Local\TrimBox$action-$($process.Id)", [ref]$signal)) {
+        return $false
+    }
+    try { return $signal.Set() } finally { $signal.Dispose() }
+}
+
+function Close-StudioWindow([System.Diagnostics.Process]$process) {
+    $process.Refresh()
+    if ($process.HasExited) { return $true }
+    # В трее MainWindowHandle может указывать на служебное окно драйвера.
+    if (!(Send-StudioSignal $process 'Close') -and !$process.CloseMainWindow()) { return $false }
+    return $process.WaitForExit(5000)
+}
+
 # Windows блокирует запущенный exe. Отдельная копия оставляет Cargo свободный доступ к сборке.
 $runDir = New-Item -ItemType Directory -Path 'target\watch' -Force
 $exe = Join-Path $runDir.FullName 'TrimBox-Studio.exe'
+$previous = Get-Process -Name 'TrimBox-Studio' -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -eq $exe } | Select-Object -First 1
 try {
     $lock = [IO.File]::Open((Join-Path $runDir.FullName 'session.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
 } catch [IO.IOException] {
-    throw 'Режим разработки уже запущен или папка target\watch занята.'
+    if ($previous -and (Send-StudioSignal $previous 'Restore')) {
+        Write-Host 'Вернул Studio из трея. Автосборка уже работает.'
+        return
+    }
+    Write-Host 'Автосборка уже работает в другом терминале.'
+    return
 }
 
 $studio = $null
@@ -36,10 +59,25 @@ try {
             if ($LASTEXITCODE -ne 0) {
                 Write-Warning 'Сборка не удалась. Исправь ошибку и сохрани файл для повтора.'
             } elseif ($inputs -eq (Get-StudioInputs)) {
+                if ($previous -and !$previous.HasExited) {
+                    # Терминал предыдущей сессии закрылся, но его копия Studio осталась.
+                    if ((Get-FileHash -LiteralPath $exe).Hash -eq (Get-FileHash -LiteralPath 'target\debug\TrimBox-Studio.exe').Hash) {
+                        $studio = $previous
+                        $previous = $null
+                        $null = Send-StudioSignal $studio 'Restore'
+                        Write-Host 'Подключился к уже работающей Studio. Жду изменений...'
+                        continue
+                    }
+                    if (!(Close-StudioWindow $previous)) {
+                        Write-Warning 'Предыдущее окно Studio занято. Закрой его и сохрани файл для повтора.'
+                        continue
+                    }
+                    $previous.Dispose()
+                }
+                $previous = $null
                 if ($studio) {
                     if ($studio.HasExited) { break }
-                    $studio.Refresh()
-                    if (!$studio.CloseMainWindow() -or !$studio.WaitForExit(5000)) {
+                    if (!(Close-StudioWindow $studio)) {
                         Write-Warning 'Не удалось закрыть окно. Закрой диалоги Studio и сохрани файл ещё раз.'
                         continue
                     }
@@ -55,8 +93,7 @@ try {
     }
 } finally {
     if ($studio -and !$studio.HasExited) {
-        $studio.Refresh()
-        $null = $studio.CloseMainWindow()
+        $null = Close-StudioWindow $studio
     }
     $lock.Dispose()
 }

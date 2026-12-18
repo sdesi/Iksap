@@ -14,9 +14,11 @@
         {
             "label": "Studio — автосборка и перезапуск",
             "type": "process",
-            "command": "powershell.exe",
-            "args": ["-NoProfile", "-ExecutionPolicy", "RemoteSigned", "-File", "${workspaceFolder}/tools/watch.ps1"],
+            "command": "${env:SystemRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+            "options": { "cwd": "${workspaceFolder}" },
+            "args": ["-NoProfile", "-ExecutionPolicy", "RemoteSigned", "-File", ".\\tools\\watch.ps1"],
             "group": { "kind": "build", "isDefault": true },
+            "runOptions": { "instanceLimit": 2 },
             "presentation": { "panel": "dedicated", "clear": true }
         },
         {

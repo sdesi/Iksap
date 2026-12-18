@@ -24,11 +24,11 @@ pub fn setup(ctx: &Context) {
     ctx.style_mut(|s| {
         s.visuals.override_text_color = Some(INK);
         s.visuals.selection.bg_fill = PEACH;
-        s.visuals.selection.stroke = Stroke::new(1.0, ORANGE);
+        s.visuals.selection.stroke = Stroke::new(1_f32, ORANGE);
         s.visuals.window_corner_radius = 6.into();
         s.visuals.window_shadow = Default::default();
         s.visuals.window_fill = WHITE;
-        s.visuals.window_stroke = Stroke::new(1., LINE);
+        s.visuals.window_stroke = Stroke::new(1_f32, LINE);
         s.spacing.scroll.floating = true;
     });
 }
@@ -58,7 +58,7 @@ pub fn fit(p: &Painter, x: f32, y: f32, width: f32, s: &str, font: FontId, c: Co
 // Icons share an 18-point coordinate system.
 pub fn icon(p: &Painter, center: Pos2, name: &str, color: Color32) {
     let v = |x: f32, y: f32| center + vec2(x - 9., y - 9.);
-    let stroke = Stroke::new(1.35, color);
+    let stroke = Stroke::new(1.35_f32, color);
     let path = |pts: &[(f32, f32)]| {
         p.add(Shape::line(pts.iter().map(|&(x, y)| v(x, y)).collect(), stroke));
     };
@@ -66,6 +66,11 @@ pub fn icon(p: &Painter, center: Pos2, name: &str, color: Color32) {
         p.rect_stroke(Rect::from_min_size(v(x, y), vec2(w, h)), 2, stroke, StrokeKind::Inside);
     };
     match name {
+        "tray" => {
+            path(&[(3., 12.), (3., 15.), (15., 15.), (15., 12.)]);
+            path(&[(9., 2.), (9., 11.)]);
+            path(&[(5., 7.), (9., 11.), (13., 7.)]);
+        }
         "add" => {
             path(&[(2., 9.), (16., 9.)]);
             path(&[(9., 2.), (9., 16.)]);
@@ -81,6 +86,10 @@ pub fn icon(p: &Painter, center: Pos2, name: &str, color: Color32) {
             (2., 8.),
             (16., 8.),
         ]),
+        "crop" => {
+            path(&[(4., 1.), (4., 14.), (17., 14.)]);
+            path(&[(1., 4.), (14., 4.), (14., 17.)]);
+        }
         "copy" => {
             square(6., 6., 10., 10.);
             path(&[(4., 12.), (2., 12.), (2., 2.), (12., 2.), (12., 4.)]);
@@ -160,7 +169,7 @@ pub fn action(ui: &mut Ui, r: Rect, id: &str, label: &str, hint: &str, enabled: 
         };
     icon(p, pos2(x, r.center().y), id, fg);
     text(p, x + 16., r.center().y, label, 14., fg);
-    let resp = resp.on_hover_text(hint);
+    let resp = if hint.is_empty() { resp } else { resp.on_hover_text(hint) };
     enabled && resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
@@ -173,7 +182,7 @@ pub fn paper(p: &Painter, r: Rect) {
     p.add(Shape::convex_polygon(
         vec![a, left, bottom, b, r.left_bottom()],
         WHITE,
-        Stroke::new(1., Color32::from_gray(206)),
+        Stroke::new(1_f32, Color32::from_gray(206)),
     ));
     p.add(Shape::convex_polygon(vec![left, left + vec2(0., f.y), bottom], LINE, Stroke::NONE));
     let mid = r.center() + vec2(0., r.height() * 0.15);
