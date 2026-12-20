@@ -23,6 +23,7 @@ sealed class PreviewSource : IDisposable
     public bool LayersKnown { get; private set; }
     public bool IsAI { get; private set; }
     public string ColorMode { get; private set; }
+    string outputProfile;
     public string RelatedPdf { get; private set; }
     public bool IsThumbnail { get; private set; }
 
@@ -35,8 +36,52 @@ sealed class PreviewSource : IDisposable
     public string Notice { get { return Native ? engine.Notice : fallback; } }
     public string Details { get { return Native ? engine.Details : null; } }
     public string BoardName(int index) { return Native ? engine.Boards[index].name : ""; }
+    static string Clean(string text)
+    {
+        text = (text ?? "").Replace('\n',' ').Replace('\r',' ').Replace('\t',' ').Replace('\0',' ');
+        return text.Length > 1024 ? text.Substring(0,1024) : text;
+    }
+
+    // UTF-8 records for the main window. An embedded preview has no editable layers.
+    internal void WriteInfo()
+    {
+        if (IsThumbnail) {
+            try { Page(0,1,null); }
+            catch (Render.NoPreview) {
+                Console.OutputEncoding = new UTF8Encoding(false);
+                Console.WriteLine("Error\t" + Clean(Notice ?? "No embedded preview"));
+                return;
+            }
+        }
+        bool picture = !IsAI && !IsLayout && !IsPdf && !IsThumbnail;
+        if (picture) ColorMode = Render.ImageMode(file);
+        var profile = picture ? null : Render.DocumentProfile(file, IsLayout);
+        if (String.IsNullOrWhiteSpace(profile)) profile = outputProfile;
+        using (var output = new StreamWriter(Console.OpenStandardOutput(),new UTF8Encoding(false))) {
+            output.WriteLine("Document\t{0}\t{1}\t{2}\t{3}",Native ? "Native" : IsPdf ? "PDF" : picture ? "Image" : "Thumbnail",
+                Clean(ColorMode), Clean(profile), Clean(Notice));
+            if (Native && CanSwitch) output.WriteLine("Alternate");
+            if (RelatedPdf != null) output.WriteLine("Related");
+            for (int i=0; i<Count; ++i) {
+                var size = Dimensions(i);
+                output.WriteLine("Page\t{0}\t{1}\t{2}",size == null ? "" : size.WidthMm,
+                    size == null ? "" : size.HeightMm,Clean(BoardName(i)));
+            }
+            for (int i=0; i<Layers.Count; ++i)
+                output.WriteLine("Layer\t{0}\t{1}",Initial[i],Clean(Layers[i]));
+            output.WriteLine("End");
+        }
+    }
     internal PdfChecks.Sheet Dimensions(int index)
     {
+        if (pdf != null) {
+            using (var page = pdf.GetPage((uint)index)) {
+                return new PdfChecks.Sheet {
+                    WidthMm = (page.Size.Width * 25.4 / 96).ToString("0.##",System.Globalization.CultureInfo.InvariantCulture),
+                    HeightMm = (page.Size.Height * 25.4 / 96).ToString("0.##",System.Globalization.CultureInfo.InvariantCulture)
+                };
+            }
+        }
         if (!Native || (engine is AiEngine && ((AiEngine)engine).Outside)) return null;
         var board = engine.Boards[index];
         if (!(board.width > 0 && board.height > 0)) return null;
@@ -79,6 +124,11 @@ sealed class PreviewSource : IDisposable
             return;
         }
         if (ext != ".pdf" && !IsAI) return;
+        // Grid previews use the original PDF visibility, without enumerating layers.
+        if (!IsAI && Render.Tiles) {
+            OpenPdf();
+            return;
+        }
         bool container = !IsAI || HasPdfHeader(file);
         string type = "unknown";
         if (container) {
@@ -167,6 +217,7 @@ sealed class PreviewSource : IDisposable
             var states = new StringBuilder();
             string line;
             while ((line = process.StandardOutput.ReadLine()) != null) {
+                if (line.StartsWith("Profile\t")) { outputProfile = line.Substring(8); continue; }
                 if (line.Length < 2) continue;
                 states.Append(line[0]);
                 Layers.Add(line.Substring(1));
@@ -242,7 +293,7 @@ sealed class PreviewSource : IDisposable
         }
         int count;
         var image = Render.Picture(file, index, out count);
-        ColorMode = IsThumbnail ? null : Render.ImageMode(file);
+        ColorMode = IsThumbnail || Render.Tiles ? null : Render.ImageMode(file);
         Count = count;
         return image;
     }

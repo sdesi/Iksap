@@ -20,6 +20,7 @@ fn same_image_in_a_form_at_two_scales() {
     let report = iksap::inspect(PDF).unwrap();
     let art = report.pages[0].artwork.as_ref().unwrap();
     assert_eq!(art.ppi, Some((150., 300.)));
+    assert_eq!(art.images, 2);
     assert!(art.live_text);
     assert!(art.checks.colors.contains("RGB"));
     assert!(art.checks.missing_fonts.contains("Helvetica"));

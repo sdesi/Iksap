@@ -12,21 +12,50 @@ fn resource(out: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
 }
 
 fn window_icon() {
+    let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let logo = "assets/iksap-logo.svg";
+    println!("cargo:rerun-if-changed={logo}");
+    let svg = resvg::usvg::Tree::from_data(
+        &fs::read(logo).unwrap(),
+        &Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
     let mut res = Vec::new();
     resource(&mut res, 0, 0, &[]);
-    let mut group = vec![0, 0, 1, 0, 1, 0, 32, 32, 0, 0, 1, 0, 32, 0];
-    // 32-bit DIB with a separate transparent mask, solid black like theme::logo.
-    let mut image = Vec::new();
-    for value in [40u32, 32, 64, 0x00200001, 0, 4096, 0, 0, 0, 0] {
-        image.extend(value.to_le_bytes());
+    let sizes = [16, 20, 24, 32, 48, 64, 128, 256];
+    let mut group = vec![0, 0, 1, 0, sizes.len() as u8, 0];
+    let mut ico = group.clone();
+    let mut pixels = Vec::new();
+    for (i, n) in sizes.into_iter().enumerate() {
+        let mut bitmap = resvg::tiny_skia::Pixmap::new(n, n).unwrap();
+        // Leave a pixel-aligned margin around the mark at each Windows icon size.
+        let margin = (n as f32 / 16.0).round();
+        let size = svg.size();
+        let scale = (n as f32 - 2.0 * margin) / size.width().max(size.height());
+        resvg::render(
+            &svg,
+            resvg::tiny_skia::Transform::from_scale(scale, scale).post_translate(margin, margin),
+            &mut bitmap.as_mut(),
+        );
+        let png = bitmap.encode_png().unwrap();
+        if n == 64 {
+            fs::write(dir.join("logo.png"), &png).unwrap();
+        }
+        let id = (i + 1) as u16;
+        let mut entry = vec![n as u8, n as u8, 0, 0, 1, 0, 32, 0];
+        entry.extend((png.len() as u32).to_le_bytes());
+        group.extend(&entry);
+        group.extend(id.to_le_bytes());
+        ico.extend(&entry);
+        ico.extend(((6 + sizes.len() * 16 + pixels.len()) as u32).to_le_bytes());
+        resource(&mut res, 3, id, &png);
+        pixels.extend(png);
     }
-    image.extend([0, 0, 0, 255].repeat(32 * 32));
-    image.extend([0; 128]);
-    group.extend((image.len() as u32).to_le_bytes());
-    group.extend(1u16.to_le_bytes());
-    resource(&mut res, 3, 1, &image);
+    ico.extend(pixels);
+    fs::write(dir.join("IksapPreview.ico"), ico).unwrap();
     resource(&mut res, 14, 1, &group);
-    let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("Iksap.res");
+    let path = dir.join("Iksap.res");
     fs::write(&path, res).unwrap();
     println!("cargo:rustc-link-arg-bin=Iksap={}", path.display());
 }
@@ -49,8 +78,13 @@ fn main() {
         "/platform:x64",
         "/optimize+",
         "/codepage:65001",
+        "/resource:src/preview/Highlight.js,Highlight.js",
     ]);
     csc.arg("/r:System.Xaml.dll")
+        .arg(format!(
+            "/win32icon:{}",
+            out.with_extension("ico").display()
+        ))
         .arg("/r:System.Web.Extensions.dll")
         .arg(format!("/out:{}", out.display()));
     for name in [
@@ -73,7 +107,10 @@ fn main() {
         csc.arg(format!("/r:{}", dll.display()));
     }
     for name in ["Data", "Storage", "Foundation", "Graphics"] {
-        csc.arg(format!(r"/r:{}\System32\WinMetadata\Windows.{name}.winmd", windows.display()));
+        csc.arg(format!(
+            r"/r:{}\System32\WinMetadata\Windows.{name}.winmd",
+            windows.display()
+        ));
     }
     for file in fs::read_dir("src/preview").unwrap().flatten() {
         let path = file.path();
@@ -81,7 +118,9 @@ fn main() {
             csc.arg(path);
         }
     }
-    let result = csc.output().expect("Не удалось запустить компилятор .NET Framework");
+    let result = csc
+        .output()
+        .expect("Не удалось запустить компилятор .NET Framework");
     assert!(
         result.status.success(),
         "{}{}",

@@ -11,6 +11,38 @@ pub struct TrimResult {
     pub skipped: usize,
 }
 
+pub fn split_pdf(source: &Path) -> Result<usize> {
+    let doc = Document::load(source)?;
+    if doc.is_encrypted() {
+        return Err("Password-protected PDF".into());
+    }
+    let pages: Vec<_> = doc.get_pages().into_keys().collect();
+    if pages.len() < 2 {
+        return Err("This PDF has fewer than two pages".into());
+    }
+    let stem = source.file_stem().ok_or("Missing PDF name")?;
+    let mut paths = Vec::new();
+    for i in &pages {
+        let mut name = stem.to_owned();
+        name.push(format!("_{i:02}.pdf"));
+        let path = source.with_file_name(&name);
+        if path.try_exists()? {
+            return Err(format!("Already exists: {}", name.to_string_lossy()).into());
+        }
+        paths.push(path);
+    }
+    for (index, path) in paths.iter().enumerate() {
+        let mut single = doc.clone();
+        let remove: Vec<_> = pages.iter().copied().filter(|n| *n != pages[index]).collect();
+        single.delete_pages(&remove);
+        single.prune_objects();
+        if let Err(e) = write_new(&mut single, path) {
+            return Err(format!("{index} pages saved · {e}").into());
+        }
+    }
+    Ok(paths.len())
+}
+
 /// Создаёт новую копию без перерисовки содержимого страниц.
 pub fn trim_copy(input: &Path, output: &Path) -> Result<TrimResult> {
     if input == output {
@@ -44,6 +76,11 @@ pub fn trim_copy(input: &Path, output: &Path) -> Result<TrimResult> {
         return Err("No pages with a TrimBox".into());
     }
 
+    write_new(&mut doc, output)?;
+    Ok(result)
+}
+
+pub(crate) fn write_new(doc: &mut Document, output: &Path) -> Result<()> {
     // create_new не даст перезаписать оригинал даже через другое имя или ссылку.
     let target = File::create_new(output).map_err(|err| match err.kind() {
         ErrorKind::AlreadyExists => "File already exists. Choose another name".to_string(),
@@ -55,12 +92,39 @@ pub fn trim_copy(input: &Path, output: &Path) -> Result<TrimResult> {
         let _ = fs::remove_file(output);
         return Err(err.into());
     }
-    Ok(result)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_preserves_pages_and_prevents_overwrite() {
+        let dir = std::env::temp_dir().join(format!("iksap-split-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let input = dir.join("Печать.pdf");
+        fs::copy("tests/print.pdf", &input).unwrap();
+        let original = crate::inspect(&input).unwrap();
+        let second = dir.join("Печать_02.pdf");
+        fs::write(&second, b"existing").unwrap();
+        assert!(split_pdf(&input).is_err());
+        assert_eq!(fs::read(&second).unwrap(), b"existing");
+        assert!(!dir.join("Печать_01.pdf").exists());
+        fs::remove_file(second).unwrap();
+        assert_eq!(split_pdf(&input).unwrap(), 2);
+        for (i,p) in original.pages.iter().enumerate() {
+            let path = dir.join(format!("Печать_{:02}.pdf", i+1));
+            let part = crate::inspect(path).unwrap();
+            assert_eq!(part.pages.len(),1);
+            assert_eq!(part.profiles,original.profiles);
+            assert_eq!(part.pages[0].size_mm,p.size_mm);
+            assert_eq!(part.pages[0].bleed_mm,p.bleed_mm);
+            assert_eq!(part.pages[0].artwork.as_ref().unwrap().images,p.artwork.as_ref().unwrap().images);
+        }
+        assert_eq!(fs::read(input).unwrap(), fs::read("tests/print.pdf").unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn trim_preserves_artwork_unmarked_pages_and_existing_files() {

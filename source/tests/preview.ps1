@@ -13,19 +13,56 @@ function Test-Preview($path, $width, $height, $page = 0, $count = 1) {
 }
 try {
     Add-Type -AssemblyName System.Drawing
+    $raster = $render.GetMethod('RasterInfo',[Reflection.BindingFlags]'Static,NonPublic')
     $bitmap = [Drawing.Bitmap]::new(72, 36)
     try {
         foreach ($format in 'Jpeg','Png','Gif','Tiff','Bmp') {
             $file = Join-Path $folder "Пример файла.$format"
             $bitmap.Save($file, [Drawing.Imaging.ImageFormat]::$format)
             Test-Preview $file 72 36
+            $fields = $raster.Invoke($null, [object[]]@($file.PSObject.BaseObject)).Split([char]9)
+            if ($fields[0] -ne '72' -or $fields[1] -ne '36') {throw "Wrong original image dimensions for $format"}
+            if ($format -eq 'Tiff' -and $fields[3] -ne '1') {throw 'Expected flat TIFF'}
         }
     } finally { $bitmap.Dispose() }
+    $export = $assembly.GetType("SmartPsd").GetMethod('Export',[Reflection.BindingFlags]'NonPublic,Static')
+    $original = Join-Path $folder 'Пример файла.Png'
+    $placed = Join-Path $folder 'Объект.psd'
+    $call = New-Object 'object[]' 1
+    $call[0] = [string[]]@('--smart','0',$original,$placed)
+    $null = $export.Invoke($null,$call)
+    Test-Preview $placed 72 36
+    # RLE composite with no thumbnail, produced independently of Iksap.
+    $layered = Join-Path $folder 'Layers.PSD'
+    [IO.File]::Copy((Resolve-Path 'tests/layers.psd.fixture').Path,$layered)
+    Test-Preview $layered 60 40
+    $binary = [Text.Encoding]::GetEncoding(28591)
+    $psd = $binary.GetString([IO.File]::ReadAllBytes($placed))
+    foreach ($record in '8BPS','8BIMSoLd','8BIMlnk2','liFD',$binary.GetString([IO.File]::ReadAllBytes($original))) {
+        if (!$psd.Contains($record)) { throw 'Missing embedded smart object data' }
+    }
+    $layers = $assembly.GetType('TiffLayers').GetMethod('Count',[Reflection.BindingFlags]'Static,NonPublic')
+    foreach ($pair in @('8BIMLayr','MIB861rL','MIB823rL')) {
+        $data = [IO.MemoryStream]::new()
+        $writer = [IO.BinaryWriter]::new($data)
+        try {
+            # One little-endian IFD entry, with a negative layer count for merged alpha.
+            $writer.Write([byte[]]@(73,73,42,0,8,0,0,0,1,0,92,147,7,0,52,0,0,0,26,0,0,0,0,0,0,0))
+            $writer.Write([Text.Encoding]::ASCII.GetBytes('Adobe Photoshop Document Data Block' + [char]0 + $pair))
+            if ($pair.StartsWith('8BIM')) { $writer.Write([byte[]]@(0,0,0,2,255,253,0,0)) }
+            else { $writer.Write([byte[]]@(2,0,0,0,253,255,0,0)) }
+            if ($layers.Invoke($null,[object[]]@($data)) -ne '3') {throw "Wrong layer count for $pair"}
+            $data.SetLength(48)
+            if ($layers.Invoke($null,[object[]]@($data)) -ne '') {throw 'Invalid layer tag must stay unknown'}
+        } finally { $writer.Dispose() }
+    }
     $jpeg = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $folder 'Пример файла.Jpeg')))
     $ai = Join-Path $folder 'Без PDF.ai'
-    $packet = "<x:xmpmeta xmlns:x='adobe:ns:meta/'><CreatorTool>Adobe Illustrator</CreatorTool><Thumbnails><image>$jpeg</image></Thumbnails></x:xmpmeta>"
+    $packet = "<x:xmpmeta xmlns:x='adobe:ns:meta/' xmlns:ps='http://ns.adobe.com/photoshop/1.0/' ps:ICCProfile='Coated Test'><CreatorTool>Adobe Illustrator</CreatorTool><Thumbnails><image>$jpeg</image></Thumbnails></x:xmpmeta>"
     [IO.File]::WriteAllText($ai, $packet)
     Test-Preview $ai 72 36
+    $profile = $render.GetMethod('DocumentProfile',[Reflection.BindingFlags]'NonPublic,Static')
+    if ($profile.Invoke($null, [object[]]@($ai.PSObject.BaseObject,$false)) -ne 'Coated Test') {throw 'Document ICC missing'}
     $indd = Join-Path $folder 'Вёрстка.indd'
     [IO.File]::WriteAllText($indd, $packet)
     try {
@@ -37,6 +74,7 @@ try {
     $layout = "<x:xmpmeta xmlns:x='adobe:ns:meta/'><format>application/x-indesign</format><PageInfo><image>$jpeg</image><image>$jpeg</image></PageInfo></x:xmpmeta>"
     [IO.File]::AppendAllText($indd, $layout)
     Test-Preview $indd 72 36 1 2
+    if ($profile.Invoke($null, [object[]]@($indd.PSObject.BaseObject,$true))) {throw 'Placed AI profile reported as INDD profile'}
     $pdf = (Resolve-Path 'tests/print.pdf').Path
     # Тот же дочерний процесс и UTF-8, что и у значков в Проводнике.
     $session = [Activator]::CreateInstance($assembly.GetType('QuickCheck+ScanSession'),$true)
@@ -106,14 +144,9 @@ try {
     } finally { $src.Dispose() }
     if ([IO.File]::ReadAllText($file) -cne $doc) { throw 'Original file changed' }
     $inks = [int[]]::new(4)
-    $estimate = $assembly.GetType('InkMeter').GetMethod('Estimate',[Reflection.BindingFlags]'NonPublic,Static')
-    foreach ($rgb in @(@(0,0,0,'0,0,0,100'),@(255,255,255,'0,0,0,0'),@(0,255,255,'100,0,0,0'))) {
-        $estimate.Invoke($null,[object[]]@($rgb[0],$rgb[1],$rgb[2],$inks))
-        if (($inks -join ',') -ne $rgb[3]) { throw 'Incorrect RGB estimate' }
-    }
     $mapType = $assembly.GetType('CmykMap')
     $sample = $mapType.GetMethod('Sample',[Reflection.BindingFlags]'NonPublic,Instance')
-    $ctor = $mapType.GetConstructors('NonPublic,Instance')[0]
+    $ctor = $mapType.GetConstructor('NonPublic,Instance',$null,[Type[]]@([IO.Stream]),$null)
     $header = [Text.Encoding]::ASCII.GetBytes(("P7","WIDTH 1","HEIGHT 1","DEPTH 4","MAXVAL 255","TUPLTYPE CMYK","ENDHDR","") -join [char]10)
     $stream = [IO.MemoryStream]::new([byte[]]($header + @(255,0,0,0)))
     $map = $ctor.Invoke([object[]]@($stream))
@@ -125,6 +158,38 @@ try {
     } catch { if ($_.Exception.GetBaseException() -isnot [IO.EndOfStreamException]) { throw } }
     if ((Test-Path -LiteralPath "$env:LOCALAPPDATA\Iksap\MuPDF\1.28.5\mutool.exe") -or (Test-Path -LiteralPath "$env:LOCALAPPDATA\TrimBox\MuPDF\1.28.5\mutool.exe")) {
         $readMap = $mapType.GetMethod('Read',[Reflection.BindingFlags]'NonPublic,Static')
+        $readSpots = $mapType.GetMethod('ReadSpots',[Reflection.BindingFlags]'NonPublic,Static')
+        $highlight = $assembly.GetType("RgbMask").GetMethod('Highlight',[Reflection.BindingFlags]'NonPublic,Static')
+        function Test-Highlight($path,$kind,$x,$y,$expected) {
+            $img = $highlight.Invoke($null,[object[]]@($path.PSObject.BaseObject,0,'',$kind.PSObject.BaseObject,[uint32]300,'',[Threading.CancellationToken]::None))
+            $img.CopyPixels([Windows.Int32Rect]::new(($x*$img.PixelWidth),($y*$img.PixelHeight),1,1),$pixel,4,0)
+            if (($pixel[3] -gt 0) -ne $expected) { throw "Unexpected $kind highlight at $x, $y" }
+        }
+        Test-Highlight $pdf low 0.2 0.65 $false
+        Test-Highlight $pdf low 0.6 0.65 $true
+        $spotFile = Join-Path $folder 'spots.pdf'
+        $paint = '/Ink cs .7 scn 0 0 50 100 re f 1 0 0 0 k 50 0 50 100 re f'
+        $spotObjects = $objects.Clone()
+        $spotObjects[2] = $objects[2].Replace('/Properties','/ColorSpace << /Ink [/Separation /PANTONE#20186#20C /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 .6 0] /N 1 >>] >> /Properties')
+        $spotObjects[3] = $objects[3].Replace($content,$paint.PadRight($content.Length))
+        $spotDoc="%PDF-1.6"+[char]10
+        $offsets="xref"+[char]10+"0 7"+[char]10+"0000000000 65535 f "+[char]10
+        $i=1
+        foreach($obj in $spotObjects){$offsets+=$spotDoc.Length.ToString('0000000000')+" 00000 n "+[char]10; $spotDoc+="$i 0 obj"+[char]10+$obj+[char]10+"endobj"+[char]10;$i++}
+        $spotDoc+=$offsets+"trailer << /Size 7 /Root 1 0 R >>"+[char]10+"startxref"+[char]10+$spotDoc.Length+[char]10+"%%EOF"
+        [IO.File]::WriteAllText($spotFile,$spotDoc,[Text.Encoding]::ASCII)
+        Test-Highlight $spotFile spot 0.25 0.5 $true
+        Test-Highlight $spotFile spot 0.75 0.5 $false
+        $map=$readSpots.Invoke($null,[object[]]@($spotFile.PSObject.BaseObject,0,'1',[Threading.CancellationToken]::None))
+        $names=$mapType.GetField('names','NonPublic,Instance').GetValue($map)
+        $plates=$mapType.GetField('plates','NonPublic,Instance').GetValue($map)
+        if ($names.Length -ne 1 -or [Text.Encoding]::UTF8.GetString($names[0]) -ne 'PANTONE 186 C' -or
+            [Math]::Abs($plates[0][600]-178) -gt 1 -or $plates[0][1800] -ne 0) {throw 'Incorrect spot channel or tint'}
+        $sample.Invoke($map,[object[]]@(0.25,0.5,$inks))
+        if (($inks -join ',') -ne '0,0,0,0') { throw 'Spot counted twice in CMYK' }
+        $sample.Invoke($map,[object[]]@(0.75,0.5,$inks))
+        if (($inks -join ',') -ne '100,0,0,0') { throw 'Incorrect process plates near spot' }
+        [IO.File]::Delete($spotFile)
         $mixed = Join-Path $folder 'mixed.pdf'
         $blocks = '1 0 0 rg 0 0 50 100 re f 0 0 0 1 k 50 0 50 100 re f'
         [IO.File]::WriteAllText($mixed,$doc.Replace($content,$blocks.PadRight($content.Length)),[Text.Encoding]::ASCII)
@@ -134,13 +199,8 @@ try {
         [IO.File]::Delete($mixed)
         $strokes = '0 w 0 80 m 99 80 l S .283465 w 0 20 m 99 20 l S'
         [IO.File]::WriteAllText($mixed,$doc.Replace($content,$strokes.PadRight($content.Length)),[Text.Encoding]::ASCII)
-        $map = $readMap.Invoke($null,[object[]]@($mixed.PSObject.BaseObject,0,'1',[Threading.CancellationToken]::None))
-        $mask = $mapType.GetField('Rgb','NonPublic,Instance').GetValue($map)
-        $lines = $mask.GetType().GetProperty('Lines',[Reflection.BindingFlags]'NonPublic,Instance').GetValue($mask,$null)
-        foreach ($y in 480,1920) {
-            $lines.CopyPixels([Windows.Int32Rect]::new(1200,$y,1,1),$pixel,4,0)
-            if (($pixel[3] -gt 0) -ne ($y -eq 480)) { throw 'Incorrect thin line highlight' }
-        }
+        Test-Highlight $mixed thin 0.5 0.2 $true
+        Test-Highlight $mixed thin 0.5 0.8 $false
         [IO.File]::Delete($mixed)
         # Preserve stream length and xref offsets in the layered fixture.
         $cmyk = Join-Path $folder 'inks.pdf'
@@ -205,19 +265,9 @@ try {
         } finally { $src.Dispose() }
         if ((Get-FileHash -LiteralPath $book).Hash -ne $before) { throw 'INDD source changed' }
     }
-    # При закрытии WPF может вызвать Deactivated раньше Closed.
-    # Воспроизводим порядок без показа окна и перехвата клавиатуры.
+    # The standalone viewer shares the Rust document pane. Its tray bridge must be idle initially.
     $preview = $assembly.GetType("Preview")
-    $flags = [Reflection.BindingFlags]'Instance,NonPublic'
-    $ctor = $preview.GetConstructor($flags, $null, [type[]]@([string]), $null)
-    $active = $preview.GetField('active', 'NonPublic,Static')
-    $window = $ctor.Invoke([object[]]@($pdf.PSObject.BaseObject))
-    $active.SetValue($null, $window)
-    $closing = [System.ComponentModel.CancelEventArgs]::new()
-    $preview.GetMethod('OnClosing', $flags).Invoke($window, [object[]]@($closing))
-    if ($null -ne $active.GetValue($null)) { throw 'Closing preview still active' }
-    $preview.GetMethod('OnDeactivated', $flags).Invoke($window, [object[]]@([EventArgs]::Empty))
-    $window.Close()
+    if ($preview.GetMethod('CloseActive').Invoke($null,@())) { throw 'Unexpected active preview' }
     $svg = Join-Path $folder 'Рисунок 1.svg'
     [IO.File]::WriteAllText($svg, '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="100" height="50" fill="red"/></svg>')
     Test-Preview $svg 2400 1200

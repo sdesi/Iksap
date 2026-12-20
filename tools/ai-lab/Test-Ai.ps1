@@ -4,7 +4,10 @@ param(
     [string]$Lab = "$PSScriptRoot\..\..\source\target\ai-lab"
 )
 $ErrorActionPreference = 'Stop'
-$vc = (Resolve-Path -LiteralPath "$Lab\vectorcraft-cli.exe").Path
+$vc = @("$Lab\vectorcraft-cli.exe", "$env:LOCALAPPDATA\Iksap\VectorCraft\0.26.0\vectorcraft-cli.exe",
+    "$env:LOCALAPPDATA\TrimBox\VectorCraft\0.26.0\vectorcraft-cli.exe") | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if (!$vc) { throw 'Install VectorCraft 0.26.0 first' }
+$null = New-Item -ItemType Directory -Force -Path $Lab
 if ((Get-FileHash -LiteralPath $vc).Hash -ne '251832107D423D7A1E3717E429C278107EBCB9204DB0BC1C526C28FA1217B283') {
     throw 'Expected the Windows x64 portable CLI from VectorCraft 0.26.0'
 }

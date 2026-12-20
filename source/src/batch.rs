@@ -5,14 +5,43 @@ use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
 };
 use iksap::Report;
+use crate::design::Design;
+use crate::raster::{Raster, Reader, IMAGES};
 
-pub type Scan = Result<Report, String>;
+pub enum Document {
+    Pdf(Report,crate::preview_pdf::Layers),
+    Design(Design),
+    Raster(Raster),
+}
+pub type Scan = Result<Document, String>;
+
+const TYPES: &[&str] = &["pdf", "ai", "ait", "indd", "indt"];
+
+fn supported(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| TYPES.iter().chain(IMAGES).any(|t| ext.eq_ignore_ascii_case(t)))
+}
+
+pub fn inspect(path: &Path) -> Scan {
+    inspect_mode(path,false,&mut Reader::default())
+}
+fn inspect_mode(path: &Path,alternate:bool, images: &mut Reader) -> Scan {
+    if path.extension().is_some_and(|ext| IMAGES.iter().any(|t| ext.eq_ignore_ascii_case(t))) {
+        return images.inspect(path).map(Document::Raster);
+    }
+    if is_pdf(path) || (alternate && path.extension().is_some_and(|e|e.eq_ignore_ascii_case("ai") || e.eq_ignore_ascii_case("ait"))) {
+        let doc = lopdf::Document::load(path).map_err(|e|e.to_string())?;
+        let report = iksap::inspect_document(&doc).map_err(|e|e.to_string())?;
+        Ok(Document::Pdf(report,crate::preview_pdf::Layers::from_pdf(&doc)))
+    } else {
+        Design::inspect(path,alternate).map(Document::Design)
+    }
+}
 
 fn is_pdf(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
 }
 
-fn find_pdfs(mut folders: Vec<PathBuf>) -> (Vec<PathBuf>, usize) {
+fn find_documents(mut folders: Vec<PathBuf>) -> (Vec<PathBuf>, usize) {
     let mut files = Vec::new();
     let mut skipped = 0;
     while let Some(folder) = folders.pop() {
@@ -39,7 +68,7 @@ fn find_pdfs(mut folders: Vec<PathBuf>) -> (Vec<PathBuf>, usize) {
                     }
                 }
                 folders.push(entry.path());
-            } else if kind.is_file() && is_pdf(&entry.path()) {
+            } else if kind.is_file() && supported(&entry.path()) {
                 files.push(entry.path());
             }
         }
@@ -108,20 +137,51 @@ pub struct File {
 }
 
 impl File {
+    pub fn raster(&self) -> Option<&Raster> {
+        match &self.scan {
+            Some(Ok(Document::Raster(image))) => Some(image),
+            _ => None,
+        }
+    }
+    pub fn pdf(&self) -> Option<&Report> {
+        match &self.scan {
+            Some(Ok(Document::Pdf(r,_))) => Some(r),
+            _ => None,
+        }
+    }
+    pub fn design(&self) -> Option<&Design> {
+        match &self.scan {
+            Some(Ok(Document::Design(d))) => Some(d),
+            _ => None,
+        }
+    }
+    pub fn count(&self) -> usize {
+        if let Some(pdf) = self.pdf(){pdf.pages.len()}
+        else {self.design().map_or(1,|d| d.boards.len())}
+    }
     pub fn name(&self) -> String {
         self.path.file_name().unwrap_or_default().to_string_lossy().into_owned()
     }
     pub fn rows(&self) -> impl Iterator<Item = [String; 6]> + '_ {
-        let (message, report) = match &self.scan {
-            None => (Some("Queued".into()), None),
-            Some(Err(e)) => (Some(format!("Error — {e}")), None),
-            Some(Ok(r)) => (None, Some(r)),
+        let message = match &self.scan {
+            None => Some("Queued".to_string()),
+            Some(Err(e)) => Some(format!("Error — {e}")),
+            Some(Ok(_)) => None,
         };
         message.into_iter().map(|message| {
             let mut cells: [String; 6] = Default::default();
             cells[0] = message;
             cells
-        }).chain(report.into_iter().flat_map(Self::checked_rows))
+        }).chain(self.pdf().into_iter().flat_map(Self::checked_rows))
+          .chain(self.design().into_iter().flat_map(|d| (0..d.boards.len()).map(move |i| d.row(i))))
+          .chain(self.raster().map(|image| {
+              let mut row: [String; 6] = Default::default();
+              row[1] = image.size();
+              if let Some(ppi) = image.psd.as_ref().and_then(|doc| doc.ppi) {
+                  row[4] = crate::psd::density(ppi);
+              }
+              row
+          }))
     }
 
     pub fn checked_rows(report: &Report) -> impl Iterator<Item = [String; 6]> + '_ {
@@ -173,15 +233,41 @@ pub const HEAD: [&str; 7] =
 
 #[derive(Default)]
 pub struct Batch {
+    pub alternate:bool,
     pub files: Vec<File>,
     pub revision: u64,
+    // Only scan completions from the most recent poll. Structural edits have their own revision.
+    pub checked: Vec<usize>,
     pub selected: usize,
     pub message: String,
     active: Option<Receiver<(usize, Scan)>>,
     folders: Vec<PathBuf>,
     search: Option<Receiver<(Vec<PathBuf>, usize)>>,
-    export: Option<(PathBuf, PathBuf)>,
-    saving: Option<Receiver<String>>,
+    saving: Option<Receiver<Result<Saved,String>>>,
+    pub completed: Option<SavedCopy>,
+}
+
+pub struct SavedCopy {
+    pub source: PathBuf,
+    pub path: PathBuf,
+}
+enum Saved { Copy(SavedCopy), Files(String) }
+
+#[derive(Clone,Copy)]
+pub enum Operation { Trim, Outline }
+
+fn copy_path(source: &Path, op: Operation) -> PathBuf {
+    let suffix = match op { Operation::Trim => "_no-bleed", Operation::Outline => "_curv" };
+    let stem = source.file_stem().unwrap_or_default();
+    for i in 1.. {
+        let mut name = stem.to_owned();
+        name.push(suffix);
+        if i > 1 {name.push(format!("_{i}"));}
+        name.push(".pdf");
+        let path = source.with_file_name(name);
+        if !path.exists() {return path;}
+    }
+    unreachable!()
 }
 
 impl Batch {
@@ -191,14 +277,16 @@ impl Batch {
         for path in paths {
             if path.is_dir() {
                 self.folders.push(path);
-            } else if is_pdf(&path) {
+            } else if supported(&path) {
                 files.push(path);
             }
         }
         self.add_files(files);
     }
 
-    fn add_files(&mut self, files: Vec<PathBuf>) {
+    // Explorer has already filtered these paths with the viewer's full format list.
+    pub fn add_files(&mut self, files: Vec<PathBuf>) {
+        self.message.clear();
         let before = self.files.len();
         let mut known: HashSet<_> = self.files.iter().map(|f| f.path.clone()).collect();
         for path in files {
@@ -211,7 +299,7 @@ impl Batch {
             self.revision += 1;
             self.selected = before;
         } else if !self.searching() {
-            self.message = "No new PDFs".into();
+            self.message = "No new documents".into();
         }
     }
 
@@ -220,30 +308,61 @@ impl Batch {
     }
 
     pub fn exporting(&self) -> bool {
-        self.export.is_some() || self.saving.is_some()
+        self.saving.is_some()
     }
 
-    pub fn save_trimmed(&mut self, ctx: &Context) {
-        let source = &self.files[self.selected].path;
-        let stem = source.file_stem().unwrap_or_default().to_string_lossy();
-        let dialog = rfd::FileDialog::new()
-            .set_title("Save trimmed PDF")
-            .set_directory(source.parent().unwrap_or(Path::new(".")))
-            .set_file_name(format!("{stem} - trimmed.pdf"))
-            .add_filter("PDF", &["pdf"]);
-        if let Some(mut output) = dialog.save_file() {
-            if !is_pdf(&output) {
-                output.set_extension("pdf");
-            }
-            self.export = Some((source.clone(), output));
-            self.message.clear();
-            ctx.request_repaint();
-        }
+    pub fn save_copy(&mut self, ctx: &Context, op: Operation) {
+        if self.exporting() || self.files[self.selected].pdf().is_none() || self.alternate { return; }
+        let source = self.files[self.selected].path.clone();
+        self.message.clear();
+        self.saving = Some(background(ctx,move || {
+            let path = copy_path(&source,op);
+            match op {
+                Operation::Trim => iksap::trim_copy(&source,&path).map(|_|()),
+                Operation::Outline => iksap::outline_copy(&source,&path),
+            }.map_err(|e|format!("Save failed · {e}"))?;
+            Ok(Saved::Copy(SavedCopy{source,path}))
+        }));
+        ctx.request_repaint();
+    }
+
+    // Independent exports stay on disk and do not change the selection or the queue.
+    pub fn export(&mut self, ctx: &Context) {
+        let file = &self.files[self.selected];
+        let split = file.pdf().is_some() && file.count() > 1;
+        if self.exporting() || self.alternate || (!split && file.raster().is_none()) { return; }
+        let source = file.path.clone();
+        self.message.clear();
+        self.saving = Some(background(ctx, move || {
+            let note = if split {
+                let n = iksap::split_pdf(&source).map_err(|e| format!("Split failed · {e}"))?;
+                format!("Saved {n} PDFs next to the original")
+            } else {
+                let path = crate::raster::smart_object(&source)?;
+                format!("Saved · {}", path.file_name().unwrap_or_default().to_string_lossy())
+            };
+            Ok(Saved::Files(note))
+        }));
+        ctx.request_repaint();
+    }
+
+    pub fn insert_copy(&mut self, copy: SavedCopy) {
+        // Discard pending index-based results before shifting rows.
+        self.active = None;
+        self.files.retain(|f| f.path != copy.path);
+        self.selected = self.files.iter().position(|f| f.path == copy.source)
+            .map_or(self.files.len(),|i| i+1);
+        self.files.insert(self.selected, File{path:copy.path,scan:None});
+        self.revision += 1;
     }
     pub fn pick(&mut self) {
         if let Some(paths) = rfd::FileDialog::new()
-            .set_title("Add PDFs")
+            .set_title("Add files")
+            .add_filter("Documents and images", &[TYPES, IMAGES].concat())
+            .add_filter("Images", IMAGES)
             .add_filter("PDF", &["pdf"])
+            .add_filter("Illustrator", &["ai","ait"])
+            .add_filter("InDesign", &["indd","indt"])
             .pick_files()
         {
             self.add(paths);
@@ -282,6 +401,9 @@ impl Batch {
     }
     pub fn copy(&mut self, ctx: &Context) {
         let mut text = HEAD.join("\t");
+        if self.files.iter().any(|f| f.raster().is_some()) {
+            text = text.replace("Size, mm", "Size, mm or px");
+        }
         for file in &self.files {
             for row in file.rows() {
                 text.push_str(&format!("\n{}\t{}", file.path.display(), row.join("\t")));
@@ -313,7 +435,7 @@ impl Batch {
         }
         if !self.folders.is_empty() {
             let folders = std::mem::take(&mut self.folders);
-            self.search = Some(background(ctx, move || find_pdfs(folders)));
+            self.search = Some(background(ctx, move || find_documents(folders)));
         }
     }
 
@@ -328,12 +450,19 @@ impl Batch {
         if ctx.input_mut(|i| i.consume_key(eframe::egui::Modifiers::CTRL, eframe::egui::Key::O)) {
             self.pick();
         }
+        self.poll(ctx);
+    }
+
+    pub fn poll(&mut self, ctx: &Context) {
+        self.checked.clear();
         self.update_folders(ctx);
         if let Some(rx) = &self.saving {
-            self.message = match rx.try_recv() {
-                Ok(message) => message,
+            match rx.try_recv() {
+                Ok(Ok(Saved::Copy(copy))) => self.completed = Some(copy),
+                Ok(Ok(Saved::Files(message))) => self.message = message,
+                Ok(Err(message)) => self.message = message,
                 Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => "Save interrupted".into(),
+                Err(TryRecvError::Disconnected) => self.message = "Save interrupted".into(),
             };
             self.saving = None;
         }
@@ -342,6 +471,7 @@ impl Batch {
                 match rx.try_recv() {
                     Ok((i, scan)) => {
                         self.files[i].scan = Some(scan);
+                        self.checked.push(i);
                         self.revision += 1;
                     }
                     Err(TryRecvError::Empty) => return,
@@ -349,19 +479,6 @@ impl Batch {
                 }
             }
             self.active = None;
-        }
-        if let Some((source, output)) = self.export.take() {
-            self.saving =
-                Some(background(ctx, move || match iksap::trim_copy(&source, &output) {
-                    Ok(r) if r.skipped > 0 => format!(
-                        "Saved · Pages without TrimBox — {} · {}",
-                        r.skipped,
-                        output.display()
-                    ),
-                    Ok(_) => format!("Saved · {}", output.display()),
-                    Err(e) => format!("Save failed · {e}"),
-                }));
-            return;
         }
         // Check a short run without waiting for a UI frame between files.
         let jobs: Vec<_> = self.files.iter().enumerate()
@@ -371,9 +488,11 @@ impl Batch {
             let (tx, rx) = mpsc::sync_channel(8);
             self.active = Some(rx);
             let ctx = ctx.clone();
+            let alternate=self.alternate;
             std::thread::spawn(move || {
+                let mut images = Reader::default();
                 for (i, path) in jobs {
-                    let scan = std::panic::catch_unwind(|| iksap::inspect(&path).map_err(|e| e.to_string()))
+                    let scan = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inspect_mode(&path,alternate,&mut images)))
                         .unwrap_or_else(|_| Err("Preflight interrupted".into()));
                     if tx.send((i, scan)).is_err() { return; }
                     ctx.request_repaint();
@@ -388,6 +507,37 @@ impl Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_group_appends_supported_previews_without_replacing_work() {
+        let mut b = Batch::default();
+        b.add(["tests/print.pdf".into()]);
+        let first = b.files[0].path.clone();
+        let selection = vec![first.clone(), "Печать 1.pdf".into(), "Image.png".into(), "Logo.ai".into()];
+        b.add_files(selection.clone());
+        b.add_files(selection);
+        assert_eq!(b.files.len(), 4);
+        assert_eq!(b.files[0].path,first);
+        assert_eq!(b.selected,1);
+        assert_eq!(b.files[2].name(),"Image.png");
+    }
+
+    #[test]
+    fn design_formats_in_folder_and_drop_are_case_insensitive() {
+        let dir = std::env::temp_dir().join(format!("iksap-formats-{}",std::process::id()));
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        for name in ["file.Ai", "nested/design.INDD", "a.ait", "b.indt", "test.pdf", "other.txt", "nested/Print.TiFF", "one.JPG", "two.png", "three.Webp"] {
+            std::fs::write(dir.join(name), []).unwrap();
+        }
+        let (paths,skipped) = find_documents(vec![dir.clone()]);
+        assert_eq!((paths.len(),skipped),(9,0));
+        let mut batch = Batch::default();
+        batch.add(paths);
+        batch.add([dir.join("file.Ai"), dir.join("other.txt")]);
+        assert_eq!(batch.files.len(),9);
+        assert_eq!(batch.files.iter().filter(|f| is_pdf(&f.path)).count(),1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn scan_queue_continues_without_frames_and_discards_removed_rows() {
@@ -432,18 +582,26 @@ mod tests {
             .map(|path| DroppedFile { path: Some(path), ..Default::default() })
             .collect();
         let _ = ctx.run(RawInput { dropped_files, ..Default::default() }, |ctx| batch.update(ctx));
-        let copy = dir.join("Копия.pdf");
-        batch.export = Some((file.clone(), copy.clone()));
+        let copy = file.with_file_name("Макет_no-bleed.pdf");
+        batch.files[0].scan = Some(inspect(&file));
+        batch.save_copy(&ctx,Operation::Trim);
         let start = Instant::now();
         while batch.searching() || batch.exporting() || batch.done() < batch.files.len() {
             assert!(start.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(5));
             let _ = ctx.run(RawInput::default(), |ctx| batch.update(ctx));
         }
-        assert_eq!(batch.files.len(), 2);
+        // The folder enumeration can discover the newly written file before import.
+        assert_eq!(batch.files.iter().filter(|f| f.path != copy).count(), 2);
         assert_eq!(batch.files[0].path, file);
         assert!(batch.files.iter().all(|f| matches!(f.scan, Some(Ok(_)))));
-        assert!(batch.message.contains("Pages without TrimBox — 1"));
+        let saved=batch.completed.take().unwrap();
+        batch.insert_copy(saved);
+        assert_eq!(batch.files.len(),3);
+        assert_eq!(batch.selected,1);
+        assert_eq!(batch.files[1].path,copy);
+        assert_eq!(copy_path(&file,Operation::Trim),file.with_file_name("Макет_no-bleed_2.pdf"));
+        assert_eq!(copy_path(&file,Operation::Outline),file.with_file_name("Макет_curv.pdf"));
         assert_eq!(iksap::inspect(copy).unwrap().pages.len(), 2);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -454,7 +612,7 @@ mod tests {
         let mut batch = Batch::default();
         batch.add([path.clone(), path.clone(), PathBuf::from("Cargo.toml")]);
         assert_eq!(batch.files.len(), 1);
-        batch.files[0].scan = Some(Ok(iksap::inspect(&path).unwrap()));
+        batch.files[0].scan = Some(inspect(&path));
         let rows: Vec<_> = batch.files[0].rows().collect();
         assert_eq!(&rows[0][1], "90 × 50 (TrimBox)");
         assert_eq!(&rows[0][2], "3");

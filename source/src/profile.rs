@@ -32,7 +32,7 @@ pub fn names(doc: &Document) -> Result<Vec<String>> {
 }
 
 // ICC v2 stores ASCII in desc. ICC v4 uses localized UTF-16BE records.
-fn description(data: &[u8]) -> Option<String> {
+pub fn description(data: &[u8]) -> Option<String> {
     fn number(bytes: &[u8], at: usize) -> Option<usize> {
         Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize)
     }

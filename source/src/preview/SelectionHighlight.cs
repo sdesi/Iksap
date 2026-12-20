@@ -19,20 +19,44 @@ sealed class SelectionHighlight : IDisposable
     [DllImport("user32")] static extern IntPtr WindowFromPoint(System.Drawing.Point cursor);
     [DllImport("user32")] static extern bool IsChild(IntPtr parent, IntPtr child);
 
-    // Заливка смешивается со штатным голубым фоном Проводника.
-    // Непрозрачная рамка шириной в один физический пиксель перекрывает синюю.
-    static readonly Brush[] fills = {
-        null,
-        new SolidColorBrush(Color.FromArgb(54,225,217,91)),
-        new SolidColorBrush(Color.FromArgb(88,255,209,38)),
-        new SolidColorBrush(Color.FromArgb(73,255,141,101))
-    };
-    static readonly Pen[] edges = {
-        null,
-        new Pen(new SolidColorBrush(Color.FromRgb(154,186,170)),1),
-        new Pen(new SolidColorBrush(Color.FromRgb(220,193,101)),1),
-        new Pen(new SolidColorBrush(Color.FromRgb(197,162,166)),1)
-    };
+    // Explorer already paints its selection. Blend over it without hiding text or icons.
+    readonly Brush[] fills = new Brush[4], tips = new Brush[4];
+    readonly Pen[] edges = new Pen[4];
+    bool dark;
+
+    void SetTone(int state, Color overlay, Color edge, Color tip)
+    {
+        fills[state] = new SolidColorBrush(overlay);
+        edges[state] = new Pen(new SolidColorBrush(edge),1);
+        tips[state] = new SolidColorBrush(tip);
+    }
+
+    void SyncTheme()
+    {
+        try {
+            dark = Equals(Microsoft.Win32.Registry.GetValue(
+                @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                "AppsUseLightTheme",1),0);
+        } catch (System.Security.SecurityException) { dark = false; }
+          catch (UnauthorizedAccessException) { dark = false; }
+          catch (IOException) { dark = false; }
+        if (dark) {
+            SetTone(1,Color.FromArgb(85,0,126,60),Color.FromRgb(41,162,100),Color.FromRgb(10,48,33));
+            SetTone(2,Color.FromArgb(88,169,102,0),Color.FromRgb(207,144,36),Color.FromRgb(64,43,12));
+            SetTone(3,Color.FromArgb(90,180,35,29),Color.FromRgb(216,84,78),Color.FromRgb(57,29,32));
+        } else {
+            SetTone(1,Color.FromArgb(60,74,240,126),Color.FromRgb(89,194,139),Color.FromRgb(224,248,233));
+            SetTone(2,Color.FromArgb(78,255,196,28),Color.FromRgb(228,167,48),Color.FromRgb(255,243,207));
+            SetTone(3,Color.FromArgb(78,255,117,95),Color.FromRgb(238,124,115),Color.FromRgb(255,232,230));
+        }
+        previous = null;
+    }
+
+    IntPtr SettingsChanged(IntPtr hwnd, int message, IntPtr w, IntPtr l, ref bool handled)
+    {
+        if (message == 0x001A) SyncTheme(); // WM_SETTINGCHANGE
+        return IntPtr.Zero;
+    }
     readonly DrawingVisual visual = new DrawingVisual();
     readonly Stopwatch hover = new Stopwatch();
     HwndSource source;
@@ -59,6 +83,8 @@ sealed class SelectionHighlight : IDisposable
             };
             source = new HwndSource(config);
             source.RootVisual = visual;
+            source.AddHook(SettingsChanged);
+            SyncTheme();
         }
         var scale = GetDpiForWindow(view)/96.0;
         System.Drawing.Point mouse;
@@ -83,7 +109,7 @@ sealed class SelectionHighlight : IDisposable
         if (pointed == null) target = null;
         else if (target != pointed.Path) { target = pointed.Path; hover.Restart(); }
         bool showTip = pointed != null && hover.ElapsedMilliseconds >= 800 && bounds.Width > 160*scale;
-        if (bounds == area && !showTip && !tipVisible && highlights.SequenceEqual(previous)) return;
+        if (bounds == area && !showTip && !tipVisible && previous != null && highlights.SequenceEqual(previous)) return;
         previous = highlights;
         tipVisible = showTip;
         using (var dc = visual.RenderOpen()) {
@@ -105,11 +131,11 @@ sealed class SelectionHighlight : IDisposable
         }
     }
 
-    static void Tip(DrawingContext dc, QuickCheck.Item item, double x, double y, double w, double h)
+    void Tip(DrawingContext dc, QuickCheck.Item item, double x, double y, double w, double h)
     {
         var name = Path.GetFileName(item.Path);
         var text = new FormattedText(name + "\n" + item.Note,CultureInfo.CurrentCulture,
-            FlowDirection.LeftToRight,new Typeface("IBM Plex Sans, Segoe UI"),13,Brushes.Black,1.0);
+            FlowDirection.LeftToRight,new Typeface("IBM Plex Sans, Segoe UI"),13,dark ? Brushes.WhiteSmoke : Brushes.Black,1.0);
         text.SetFontWeight(FontWeights.Bold,0,name.Length);
         text.MaxTextWidth = Math.Min(365,w-34);
         text.MaxTextHeight = Math.Max(18,h-32);
@@ -119,7 +145,7 @@ sealed class SelectionHighlight : IDisposable
         var left = Math.Max(4,Math.Min(x+16,w-width-5));
         var top = Math.Max(4,Math.Min(y+14,h-height-5));
         var box = new Rect(left,top,width,height);
-        dc.DrawRoundedRectangle(Brushes.White,new Pen(Brushes.LightGray,1),box,7,7);
+        dc.DrawRoundedRectangle(tips[item.State],edges[item.State],box,7,7);
         dc.DrawRoundedRectangle(edges[item.State].Brush,null,new Rect(left,top+6,3,height-12),1.5,1.5);
         dc.DrawText(text,new Point(left+13,top+9));
     }

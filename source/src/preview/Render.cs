@@ -12,7 +12,8 @@ using Windows.Storage.Streams;
 
 static class Render
 {
-    const int MaxEdge = 2400;
+    internal static bool Tiles;
+    static int MaxEdge { get { return Tiles ? 224 : 2400; } }
     internal static string Iksap;
     const string Formats = "|.pdf|.ai|.ait|.indd|.indt|.eps|.svg|.jpg|.jpeg|.jfif|.jpe|.png|.bmp|.gif|.tif|.tiff|.ico|.webp|.avif|.heic|.heif|.jxl|.wdp|.jxr|.psd|.psb|.dng|.nef|.arw|.cr2|.cr3|.raf|.rw2|.orf|";
 
@@ -57,6 +58,10 @@ static class Render
             return embedded;
         }
         if (ext == ".psd" || ext == ".psb") {
+            try {
+                using (var stream = Open(path)) return SmartPsd.Composite(stream,MaxEdge);
+            } catch (IOException) {
+            } catch (InvalidDataException) {}
             var thumb = Photoshop(path);
             if (thumb != null) return thumb;
         }
@@ -94,16 +99,44 @@ static class Render
         return null;
     }
 
-    internal static BitmapSource Decode(Stream stream, int maxEdge = MaxEdge)
+    static int Orientation(BitmapFrame frame)
     {
-        int width, height, orientation = 1;
-        var frame = BitmapFrame.Create(stream, BitmapCreateOptions.DelayCreation | BitmapCreateOptions.IgnoreImageCache, BitmapCacheOption.None);
-        width = frame.PixelWidth;
-        height = frame.PixelHeight;
         try {
             var meta = frame.Metadata as BitmapMetadata;
-            if (meta != null) orientation = Convert.ToInt32(meta.GetQuery("/app1/ifd/{ushort=274}"));
+            if (meta != null) return Convert.ToInt32(meta.GetQuery(meta.Format == "tiff" ?
+                "/ifd/{ushort=274}" : "/app1/ifd/{ushort=274}"));
         } catch (Exception) { }
+        return 1;
+    }
+
+    internal static string RasterInfo(string file)
+    {
+        string ext = Path.GetExtension(file).ToLowerInvariant();
+        using (var stream = Open(file)) {
+            if (ext == ".psd" || ext == ".psb") {
+                var r = new BinaryReader(stream);
+                if (Big(r) != 0x38425053) throw new InvalidDataException();
+                stream.Position = 14;
+                uint h = Big(r), w = Big(r);
+                stream.Position = 24;
+                return w + "\t" + h + "\t" + (r.ReadByte() == 0 && r.ReadByte() == 4 ? "CMYK" : "RGB");
+            }
+            var frame = BitmapFrame.Create(stream, BitmapCreateOptions.DelayCreation | BitmapCreateOptions.IgnoreImageCache, BitmapCacheOption.None);
+            int width = frame.PixelWidth, height = frame.PixelHeight;
+            bool cmyk = frame.Format.ToString().ToUpperInvariant().Contains("CMYK");
+            int rotation = Orientation(frame);
+            if (rotation >= 5 && rotation <= 8) { int tmp = width; width = height; height = tmp; }
+            string layers = "";
+            if (ext == ".tif" || ext == ".tiff") layers = TiffLayers.Count(stream);
+            return width + "\t" + height + "\t" + (cmyk ? "CMYK" : "RGB") + "\t" + layers;
+        }
+    }
+
+    internal static BitmapSource Decode(Stream stream, int maxEdge = 0)
+    {
+        if (maxEdge == 0) maxEdge = MaxEdge;
+        var frame = BitmapFrame.Create(stream, BitmapCreateOptions.DelayCreation | BitmapCreateOptions.IgnoreImageCache, BitmapCacheOption.None);
+        int width = frame.PixelWidth, height = frame.PixelHeight, orientation = Orientation(frame);
         stream.Position = 0;
         var image = new BitmapImage();
         image.BeginInit();
@@ -111,18 +144,29 @@ static class Render
         image.StreamSource = stream;
         if (width >= height && width > maxEdge) image.DecodePixelWidth = maxEdge;
         if (height > width && height > maxEdge) image.DecodePixelHeight = maxEdge;
-        if (orientation == 6) image.Rotation = Rotation.Rotate90;
+        if (orientation == 6 || orientation == 7) image.Rotation = Rotation.Rotate90;
         if (orientation == 3) image.Rotation = Rotation.Rotate180;
-        if (orientation == 8) image.Rotation = Rotation.Rotate270;
+        if (orientation == 8 || orientation == 5) image.Rotation = Rotation.Rotate270;
         image.EndInit();
         image.Freeze();
+        if (orientation == 2 || orientation == 4 || orientation == 5 || orientation == 7) {
+            var flipped = new TransformedBitmap(image, new System.Windows.Media.ScaleTransform(
+                orientation == 4 ? 1 : -1, orientation == 4 ? -1 : 1));
+            flipped.Freeze();
+            return flipped;
+        }
         return image;
     }
 
     // WinRT: ждём только в потоке отрисовки, окно и значок трея остаются доступны.
     internal static T Wait<T>(IAsyncOperation<T> operation)
     {
-        while (operation.Status == AsyncStatus.Started) Thread.Sleep(8);
+        if (operation.Status == AsyncStatus.Started) {
+            using (var done = new ManualResetEvent(false)) {
+                operation.Completed = delegate { done.Set(); };
+                done.WaitOne();
+            }
+        }
         return operation.GetResults();
     }
 
@@ -133,17 +177,21 @@ static class Render
             double edge = Math.Min(4800, MaxEdge * Math.Max(1, zoom));
             double ratio = edge / Math.Max(p.Size.Width, p.Size.Height);
             var options = new PdfPageRenderOptions {
+                  BitmapEncoderId = Windows.Graphics.Imaging.BitmapEncoder.BmpEncoderId,
                 DestinationWidth = (uint)Math.Max(1, Math.Round(ratio * p.Size.Width)),
                 DestinationHeight = (uint)Math.Max(1, Math.Round(ratio * p.Size.Height))
             };
-            var job = p.RenderToStreamAsync(data, options);
-            while (job.Status == AsyncStatus.Started) Thread.Sleep(8);
-            job.GetResults();
-            using (var reader = new DataReader(data.GetInputStreamAt(0))) {
-                var bytes = new byte[Wait(reader.LoadAsync((uint)data.Size))];
-                reader.ReadBytes(bytes);
-                using (var input = new MemoryStream(bytes)) return Decode(input, (int)edge);
-            }
+              var job = p.RenderToStreamAsync(data, options);
+              using (var done = new ManualResetEvent(false)) {
+                  job.Completed = delegate { done.Set(); };
+                  done.WaitOne();
+              }
+              job.GetResults();
+              using (var reader = new DataReader(data.GetInputStreamAt(0))) {
+                  var bytes = new byte[Wait(reader.LoadAsync((uint)data.Size))];
+                  reader.ReadBytes(bytes);
+                  using (var input = new MemoryStream(bytes)) return Decode(input, (int)edge);
+              }
         }
     }
 
@@ -151,6 +199,12 @@ static class Render
     internal static BitmapSource Thumbnail(string path, bool layout, int page, out int pages)
     {
         pages = 1;
+        var packet = DocumentPacket(path, layout);
+        return packet == null ? null : Xmp(packet, page, out pages);
+    }
+
+    static string DocumentPacket(string path, bool layout)
+    {
         using (var stream = Open(path)) {
             int length = (int)Math.Min(8 << 20, stream.Length);
             var buffer = new byte[length];
@@ -175,7 +229,7 @@ static class Render
                         if (!layout) break;
                     }
                 }
-                if (latest != null) return Xmp(latest, page, out pages);
+                if (latest != null) return latest;
                 if (length == stream.Length) break;
             }
         }
@@ -183,6 +237,25 @@ static class Render
     }
 
     internal sealed class NoPreview : Exception {}
+
+    internal static string DocumentProfile(string path, bool layout)
+    {
+        var packet = DocumentPacket(path, layout);
+        if (packet == null) return null;
+        try {
+            const string ns = "http://ns.adobe.com/photoshop/1.0/";
+            var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null };
+            using (var reader = XmlReader.Create(new StringReader(packet), settings)) {
+                while (reader.Read()) {
+                    if (reader.NodeType != XmlNodeType.Element) continue;
+                    if (reader.IsStartElement("ICCProfile", ns)) return reader.ReadElementContentAsString();
+                    var value = reader.GetAttribute("ICCProfile", ns);
+                    if (!String.IsNullOrWhiteSpace(value)) return value;
+                }
+            }
+        } catch (XmlException) {}
+        return null;
+    }
 
     static BitmapSource Xmp(string packet, int page, out int pages)
     {

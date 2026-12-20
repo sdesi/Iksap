@@ -69,11 +69,13 @@ sealed class Explorer : NativeWindow, IDisposable
     internal sealed class Listing : IDisposable
     {
         public string Current { get; private set; }
+        public List<string> Group { get; private set; }
         ShellItems items;
         int index, count;
         List<string> fallback;
 
         public Listing(string file) { Current = file; }
+        public Listing(List<string> group) { Group = group; }
 
         public void Capture(object view)
         {
@@ -262,7 +264,22 @@ sealed class Explorer : NativeWindow, IDisposable
                     matches++;
                     doc = win.Document;
                     items = doc.SelectedItems();
-                    if (items.Count != 1) continue;
+                    int count = items.Count;
+                    if (count > 1) {
+                        if (!MatchesTab((object)win, list, null)) continue;
+                        var paths = new List<string>();
+                        for (int k = 0; k < count; ++k) {
+                            try {
+                                item = items.Item(k);
+                                if (!(bool)item.IsFileSystem || (bool)item.IsFolder) continue;
+                                string file = item.Path;
+                                if (Path.IsPathRooted(file) && Render.Supports(file)) paths.Add(file);
+                            } catch (COMException) { }
+                            finally { Release(item); item = null; }
+                        }
+                        return paths.Count == 0 ? null : new Listing(paths);
+                    }
+                    if (count != 1) continue;
                     item = items.Item(0);
                     if (!(bool)item.IsFileSystem || (bool)item.IsFolder) continue;
                     string path = item.Path;
@@ -283,9 +300,12 @@ sealed class Explorer : NativeWindow, IDisposable
     protected override void WndProc(ref Message m)
     {
         if (m.Msg == 0x0312 && m.WParam.ToInt32() == 1) {
-            if (Preview.CloseActive()) return;
             try {
                 var selection = Selection();
+                if (Preview.CloseActive() && (selection == null || selection.Group == null)) {
+                    if (selection != null) selection.Dispose();
+                    return;
+                }
                 if (selection != null) open(selection);
             } catch (COMException) { }
               catch (Microsoft.CSharp.RuntimeBinder.RuntimeBinderException) { }

@@ -5,6 +5,8 @@ use std::{fs, io, path::PathBuf, process::Command};
 #[link(name = "user32")]
 unsafe extern "system" {
     fn ShowWindowAsync(hwnd: isize, cmd: i32) -> i32;
+    fn IsWindowVisible(hwnd: isize) -> i32;
+    fn IsIconic(hwnd: isize) -> i32;
     fn SetPropA(hwnd: isize, key: *const std::ffi::c_char, value: isize) -> i32;
 }
 
@@ -41,14 +43,47 @@ pub fn render_svg(path: &std::path::Path) -> iksap::Result<()> {
     Ok(())
 }
 
+pub enum Import {
+    Selection(Vec<PathBuf>),
+    Copy(crate::batch::SavedCopy),
+}
+
 #[derive(Default)]
 pub struct Tray {
     #[cfg(windows)]
     window: isize,
+    imports: Option<std::sync::mpsc::Receiver<Import>>,
     child: Option<std::sync::mpsc::Receiver<io::Result<()>>>,
 }
 
+#[cfg(windows)]
+pub fn restore_running() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenEventA(access: u32, inherit: i32, name: *const std::ffi::c_char) -> isize;
+        fn SetEvent(handle: isize) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    unsafe {
+        let event = OpenEventA(2, 0, c"Local\\IksapReopen".as_ptr());
+        if event == 0 {
+            return false;
+        }
+        let restored = SetEvent(event) != 0;
+        CloseHandle(event);
+        restored
+    }
+}
+
 impl Tray {
+    pub fn hidden(&self) -> bool {
+        #[cfg(windows)]
+        if self.child.is_some() && self.window != 0 {
+            return unsafe { IsWindowVisible(self.window) == 0 || IsIconic(self.window) != 0 };
+        }
+        false
+    }
+
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         #[cfg(windows)]
         {
@@ -57,6 +92,7 @@ impl Tray {
                 if let RawWindowHandle::Win32(win) = handle.as_raw() {
                     let mut tray = Self {
                         window: win.hwnd.get(),
+                        imports: None,
                         child: None,
                     };
                     tray.start(&_cc.egui_ctx, 300);
@@ -74,9 +110,19 @@ impl Tray {
         }
     }
 
+    pub fn selection(&self) -> Option<Import> {
+        self.imports.as_ref()?.try_recv().ok()
+    }
+
     pub fn update(&mut self, ctx: &Context, message: &mut String) {
         if let Some(rx) = &self.child {
             match rx.try_recv() {
+                #[cfg(windows)]
+                Ok(Err(err)) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    if std::env::args_os().len() == 1 && restore_running() {
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
+                }
                 Ok(Err(err)) => *message = format!("Preview failed · {err}"),
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     if ctx.input(|i| i.viewport().close_requested()) {
@@ -102,9 +148,18 @@ impl Tray {
         let window = self.window;
         let (tx, rx) = std::sync::mpsc::channel();
         self.child = Some(rx);
+        #[cfg(windows)]
+        let imports = {
+            let (send, receive) = std::sync::mpsc::channel();
+            self.imports = Some(receive);
+            send
+        };
         std::thread::spawn(move || {
             #[cfg(windows)]
-            let result = run(window, limit);
+            let result = run(window, limit, |files| {
+                let _ = imports.send(files);
+                ctx.request_repaint();
+            });
             #[cfg(not(windows))]
             let result = run();
             let failed = result.is_err();
@@ -120,24 +175,67 @@ impl Tray {
 }
 
 #[cfg(windows)]
-fn run(window: isize, limit: u32) -> io::Result<()> {
+fn run(window: isize, limit: u32, import: impl FnMut(Import)) -> io::Result<()> {
     use std::os::windows::process::CommandExt;
     if window == 0 {
         return Err(io::Error::other("Iksap window not found"));
     }
     let program = preview_program()?;
-    let result = Command::new(&program)
+    let mut child = Command::new(&program)
         .arg(std::process::id().to_string())
         .arg(window.to_string())
         .arg(limit.to_string())
         .current_dir(program.parent().unwrap())
         .creation_flags(0x08000000)
-        .status();
-    match result?.code() {
+        .stdout(std::process::Stdio::piped())
+        .spawn()?;
+    let stream = io::BufReader::new(child.stdout.take().unwrap());
+    read_selections(stream, import)?;
+    match child.wait()?.code() {
         Some(0) => Ok(()),
-        Some(2) => Err(io::Error::other("Iksap is already running in the tray")),
+        Some(2) => Err(io::ErrorKind::AlreadyExists.into()),
         _ => Err(io::Error::other("Could not start preview")),
     }
+}
+
+#[cfg(any(windows, test))]
+fn read_selections(input: impl io::BufRead, mut import: impl FnMut(Import)) -> io::Result<()> {
+    let mut files = Vec::new();
+    for line in input.lines() {
+        let path = line?;
+        if let Some((source, path)) = path.strip_prefix("copy\t").and_then(|s| s.split_once('\t')) {
+            import(Import::Copy(crate::batch::SavedCopy {
+                source: source.into(),
+                path: path.into(),
+            }));
+        } else if !path.is_empty() {
+            files.push(PathBuf::from(path));
+        } else if !files.is_empty() {
+            import(Import::Selection(std::mem::take(&mut files)));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn import_complete_selections_only() {
+    let mut groups = Vec::new();
+    read_selections(
+        "Обложка 1.pdf\r\nLogo.ai\r\n\r\nPhoto.jpg\n\npartial".as_bytes(),
+        |event| {
+            if let Import::Selection(paths) = event {
+                groups.push(paths)
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        groups,
+        vec![
+            vec![PathBuf::from("Обложка 1.pdf"), "Logo.ai".into()],
+            vec!["Photo.jpg".into()]
+        ]
+    );
 }
 
 #[cfg(windows)]

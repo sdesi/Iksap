@@ -2,8 +2,11 @@ mod artwork;
 mod preflight;
 mod profile;
 mod trim;
+mod outline;
+pub use outline::outline_copy;
+pub use profile::{description as icc_description, names as output_profiles};
 
-pub use trim::{TrimResult, trim_copy};
+pub use trim::{TrimResult, trim_copy, split_pdf};
 pub use preflight::Checks;
 
 use lopdf::{Document, Object};
@@ -44,6 +47,7 @@ fn displayed_box(bounds: [f64; 4], viewport: [f64; 4], turns: usize) -> [f64; 4]
 
 #[derive(Default)]
 pub struct Artwork {
+    pub images: usize,
     pub ppi: Option<(f64, f64)>,
     pub live_text: bool,
     pub checks: Checks,
@@ -51,6 +55,19 @@ pub struct Artwork {
 
 pub fn inspect(path: impl AsRef<Path>) -> Result<Report> {
     let doc = Document::load(path)?;
+    inspect_document(&doc)
+}
+
+pub fn inspect_document(doc: &Document) -> Result<Report> {
+    analyze(doc, true)
+}
+
+/// Explorer needs preflight results for every page, but no viewer geometry or layers.
+pub fn inspect_for_explorer(path: &Path) -> Result<Report> {
+    analyze(&Document::load(path)?, false)
+}
+
+fn analyze(doc: &Document, preview: bool) -> Result<Report> {
     if doc.is_encrypted() {
         return Err("Password required".into());
     }
@@ -103,7 +120,7 @@ pub fn inspect(path: impl AsRef<Path>) -> Result<Report> {
             rect(obj, mm).ok()
         };
         let mut boxes = Vec::new();
-        if let Some(media) = get_box("MediaBox") {
+        if preview && let Some(media) = get_box("MediaBox") {
             let crop = get_box("CropBox").unwrap_or(media);
             let viewport = [
                 media[0].max(crop[0]), media[1].max(crop[1]),

@@ -50,6 +50,25 @@ fn layers(doc: &Document) -> Result<Vec<Layer>> {
     Ok(list)
 }
 
+#[derive(Default)]
+pub struct Layers {
+    pub names: Vec<String>,
+    pub initial: String,
+    pub bits: String,
+}
+
+impl Layers {
+    pub fn from_pdf(doc:&Document) -> Self {
+        let list = layers(doc).unwrap_or_default();
+        let initial:String = list.iter().map(|l| if l.visible {'1'} else {'0'}).collect();
+        Self {names: list.into_iter().map(|l|l.name).collect(),bits:initial.clone(),initial}
+    }
+
+    pub fn visibility(&self)->Option<&str> {
+        (self.bits != self.initial).then_some(&self.bits)
+    }
+}
+
 fn change_visibility(doc: &mut Document, groups: &[Layer], bits: &str) -> Result<()> {
     if groups.len() != bits.len() || groups.is_empty() {
         return Err("Layer list changed".into());
@@ -173,6 +192,14 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
             writeln!(out, "{}", if native { "ai-only" } else { "thumbnail" })?;
         } else {
             writeln!(out, "{}", if native { "ai-pdf" } else { "pdf" })?;
+            if ai && let Ok(names) = iksap::output_profiles(&doc) {
+                for name in names {
+                    if !name.starts_with("No embedded") && !name.starts_with("Unrecognized") {
+                        writeln!(out, "Profile\t{}", name.replace(['\n','\r','\t'], " "))?;
+                        break;
+                    }
+                }
+            }
             for layer in layers(&doc)? {
                 writeln!(out, "{}{}", if layer.visible { '1' } else { '0' }, layer.name)?;
             }

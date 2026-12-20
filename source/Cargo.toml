@@ -5,10 +5,14 @@ edition = "2024"
 default-run = "Iksap"
 
 [dependencies]
+image-webp = "0.2.5"
 lopdf = { version = "0.48", default-features = false }
 eframe = { version = "0.31.1", default-features = false, features = ["glow"] }
 rfd = { version = "0.15", default-features = false }
 resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts", "raster-images"] }
+
+[build-dependencies]
+resvg = { version = "0.51", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
@@ -19,5 +23,19 @@ path = "src/main.rs"
 
 [profile.release]
 strip = "symbols"
-lto = "thin"
+lto = "fat"
 codegen-units = 1
+
+# Favour compact UI and SVG code while retaining the speed profile of the PDF engine.
+[profile.release.package.egui]
+opt-level = "s"
+[profile.release.package.epaint]
+opt-level = "s"
+[profile.release.package.eframe]
+opt-level = "s"
+[profile.release.package.winit]
+opt-level = "s"
+[profile.release.package.usvg]
+opt-level = "s"
+[profile.release.package.resvg]
+opt-level = "s"

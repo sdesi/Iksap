@@ -1,4 +1,5 @@
 use crate::{batch::File, theme::*};
+use crate::batch::Document;
 use eframe::egui::*;
 use std::io::{self, Write};
 use iksap::{Page, Report};
@@ -90,40 +91,56 @@ pub fn status(file: &File, limit: u32) -> usize {
     match &file.scan {
         None => 0,
         Some(Err(_)) => ERROR,
-        Some(Ok(r)) => r.pages.iter().map(|p| page_state(r, p, limit)).max().unwrap_or(ERROR),
+        Some(Ok(Document::Pdf(r,_))) => r.pages.iter().map(|p| page_state(r, p, limit)).max().unwrap_or(ERROR),
+        Some(Ok(Document::Design(d))) => if d.notice.is_empty() { 0 } else { WARN },
+        Some(Ok(Document::Raster(image))) => image.state(limit),
     }
 }
 
 // Ограничиваем подсказку, но ищем ошибки по всему документу, включая последнюю страницу.
 pub fn quick_note(file: &File, limit: u32) -> String {
     let report = match &file.scan {
-        Some(Ok(r)) if !r.pages.is_empty() => r,
+        Some(Ok(Document::Pdf(r,_))) if !r.pages.is_empty() => r,
+        Some(Ok(Document::Design(d))) => return d.notice.clone(),
+        Some(Ok(Document::Raster(image))) => return image.summary(limit),
         Some(Ok(_)) => return "Empty PDF".into(),
         Some(Err(e)) => {
             return format!("PDF preflight failed · {}", e.chars().take(140).collect::<String>());
         }
         None => return "Queued".into(),
     };
+    pdf_summary(report,limit).1
+}
+
+pub fn quick_check(path: &std::path::Path, limit: u32) -> String {
+    let (state,note) = match iksap::inspect_for_explorer(path) {
+        Ok(report) => pdf_summary(&report,limit),
+        Err(e) => (ERROR,format!("PDF preflight failed · {}",e.to_string().chars().take(140).collect::<String>())),
+    };
+    format!("{state}\n{note}")
+}
+
+fn pdf_summary(report: &Report, limit: u32) -> (usize,String) {
     let mut lines = vec![format!("Pages · {}     Min. PPI · {limit}", report.pages.len())];
     let mut count = 0;
-    for level in [ERROR, WARN] {
-        for (i, p) in report.pages.iter().enumerate() {
-            evaluate(report, p, limit, |severity, note| {
-                if severity == level {
-                    if count < 5 {
-                        lines.push(format!("Page {} · {note}", i + 1));
-                    }
-                    count += 1;
-                }
-            });
-        }
+    let mut state = 1;
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    for (i, page) in report.pages.iter().enumerate() {
+        evaluate(report, page, limit, |level, note| {
+            count += 1;
+            state = state.max(level);
+            let list = if level == ERROR { &mut errors } else { &mut warnings };
+            if list.len() < 5 { list.push((i+1, note)); }
+        });
     }
+    lines.extend(errors.into_iter().chain(warnings).take(5).map(|(i, note)| format!("Page {i} · {note}")));
     if count == 0 {
         lines.push("Passed".into());
     } else if count > 5 {
         lines.push(format!("More findings · {}", count - 5));
     }
-    lines.join("\n")
+    (state,lines.join("\n"))
 }
 
 fn notes(report: &Report, p: &Page, limit: u32) -> Vec<(usize, &'static str)> {
@@ -212,7 +229,7 @@ pub fn values(report: &Report, p: &Page, cells: &[String; 6], limit: u32) -> Vec
         let line = c.min_line_mm.map_or_else(|| "No data".into(), |v| {
             if v == 0. { "Hairline".into() } else { format!("{v:.3} mm") }
         });
-        row("Min. line width", line, 0);
+        row("Min. line width", line, warn(c.min_line_mm.is_some_and(|v| v < 0.1-1e-7)));
     }
     fields
 }
@@ -221,7 +238,7 @@ pub fn values(report: &Report, p: &Page, cells: &[String; 6], limit: u32) -> Vec
 pub fn write_preview(mut out: impl Write, file: &File, limit: u32) -> io::Result<()> {
     let clean = |s: &str| s.replace(['\n', '\r', '\t', '\0'], " ");
     writeln!(out, "{}", status(file, limit))?;
-    let Some(Ok(report)) = &file.scan else {
+    let Some(report) = file.pdf() else {
         writeln!(out, "Error\t{}", clean(&quick_note(file, limit)))?;
         return out.flush();
     };
@@ -247,57 +264,312 @@ pub fn write_preview(mut out: impl Write, file: &File, limit: u32) -> io::Result
     out.flush()
 }
 
-pub fn columns(ui: &mut Ui, area: Rect, path: &std::path::Path, report: &Report,
-    index: usize, cells: &[String;6], limit:u32) {
-    let page = &report.pages[index];
-    let colors = palette(ui.visuals().dark_mode);
-    let mut groups = [Vec::new(),Vec::new(),Vec::new(),Vec::new()];
-    for (label,value,level) in values(report,page,cells,limit).into_iter().skip(1) {
-        let group = match label {
-            "ICC profile" | "Object colors" | "Max. CMYK" => 1,
-            "Live text" | "Fonts" | "Rich black text" => 2,
-            "Overprint" | "White overprint" | "Transparency" => 3,
-            _ => 0,
-        };
-        groups[group].push((label,value,colors.status[level]));
-    }
-    let columns = [
-        ("Page & images",groups[0].as_slice()),("Color",&groups[1]),
-        ("Text",&groups[2]),("Print",&groups[3]),
-    ];
-    let width = area.width()/3.;
-    ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
-        ui.set_clip_rect(area);
-        ui.style_mut().always_scroll_the_only_direction = true;
-        ui.style_mut().spacing.scroll.bar_width = 5.;
-        ScrollArea::horizontal().id_salt(("properties",path,index))
-            .scroll_bar_visibility(scroll_area::ScrollBarVisibility::AlwaysVisible)
-            .auto_shrink([false,false]).show_viewport(ui, |ui,viewport| {
-                ui.set_width(width*columns.len() as f32);
-                let origin = ui.max_rect().min;
-                for (i,(title,items)) in columns.iter().enumerate() {
-                    let dx = width*i as f32;
-                    if dx+width<=viewport.left() || dx>=viewport.right() { continue; }
-                    let x = origin.x+dx;
-                    text(ui.painter(),x,origin.y+11.,title,15.,colors.ink);
-                    if items.is_empty() {
-                        text(ui.painter(),x,origin.y+42.,"No data",13.,colors.muted);
+fn ink_names(checks: &iksap::Checks) -> (String, String) {
+    let mut inks = std::collections::BTreeSet::new();
+    let mut spaces = std::collections::BTreeSet::new();
+    for space in &checks.colors {
+        if let Some((kind, names)) = space.split_once(" · ") {
+            let count = if kind == "DeviceN" { usize::MAX } else { 1 };
+            for name in names.splitn(count, ", ") {
+                match name {
+                    "Cyan" | "Magenta" | "Yellow" | "Black" => {
+                        spaces.insert("CMYK");
                     }
-                    for (n,(label,value,color)) in items.iter().enumerate() {
-                        let y = origin.y+31.+n as f32*45.;
-                        fit(ui.painter(),x,y+8.,width-12.,label,FontId::proportional(13.),colors.muted);
-                        fit(ui.painter(),x,y+27.,width-12.,value,FontId::monospace(13.),*color);
-                        ui.interact(rect(x,y,width-8.,40.),ui.id().with(("property",i,n)),Sense::hover())
-                            .on_hover_text(format!("{label}\n{value}"));
+                    "All" => {
+                        spaces.insert("Registration");
+                    }
+                    "None" => (),
+                    _ => {
+                        inks.insert(name);
+                        spaces.insert("Spot");
                     }
                 }
-            });
-    });
+            }
+        } else {
+            spaces.insert(space.as_str());
+        }
+    }
+    let names = if inks.is_empty() {
+        if checks.incomplete { "Unknown".into() } else { "None".into() }
+    } else {
+        inks.into_iter().collect::<Vec<_>>().join(", ")
+    };
+    (spaces.into_iter().collect::<Vec<_>>().join(", "), names)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Highlight {
+    Bounds, Bleed, Objects(&'static str, u32),
+}
+
+fn locate(key: &str, page: &Page, limit: u32) -> Option<Highlight> {
+    use Highlight::*;
+    let a = page.artwork.as_ref().ok()?;
+    let c = &a.checks;
+    Some(match key {
+        "Size basis" => Bounds,
+        "Bleed" if page.bleed_mm.is_some() => Bleed,
+        "Images" if a.images > 0 => Objects("images", 0),
+        "Image PPI" | "Images · PPI" if a.ppi.is_some() => {
+            if a.ppi?.0.round() < limit as f64 { Objects("low", limit) } else { Objects("images", 0) }
+        }
+        "Min. line" if c.min_line_mm? < 0.1 - 1e-7 => Objects("thin", 0),
+        "Min. line" if c.min_line_mm.is_some() => Objects("line", (c.min_line_mm? * 100000.).round() as u32),
+        "Objects" if c.colors.contains("RGB") => Objects("rgb", 0),
+        "Spot inks" if !matches!(ink_names(c).1.as_str(), "None" | "Unknown") => Objects("spot", 0),
+        "Live text" if a.live_text => Objects("text", 0),
+        "Fonts" if a.live_text && !c.unknown_font => Objects("text", 0),
+        "Missing fonts" if !c.missing_fonts.is_empty() => Objects("fonts", 0),
+        "Rich black" if c.rich_black_text => Objects("rich", 0),
+        "Overprint" if c.overprint => Objects("overprint", 0),
+        "White OP" if c.white_overprint => Objects("white", 0),
+        "Transparency" if c.transparency => Objects("alpha", 0),
+        "Max. CMYK" if c.max_cmyk.is_some() => Objects("ink", (c.max_cmyk? * 1000.).round() as u32),
+        _ => return None,
+    })
+}
+
+const COLUMN_GAP: f32 = 20.;
+const ROW_HEIGHT: f32 = 19.;
+const HEADER_HEIGHT: f32 = 18.;
+
+type Column = (&'static str, &'static [&'static str]);
+
+fn groups(width: f32) -> &'static [Column] {
+    if width >= 835. {
+        &[
+            ("Page", &["Size basis", "Bleed", "Min. line"]),
+            ("Images & ink", &["Images", "Image PPI", "Max. CMYK"]),
+            ("Color", &["ICC profile", "Objects", "Spot inks"]),
+            ("Text", &["Live text", "Fonts", "Rich black"]),
+            ("Print", &["Transparency", "Overprint", "White OP"]),
+        ]
+    } else if width >= 675. {
+        &[
+            ("Page & images", &["Size basis", "Bleed", "Images", "Image PPI"]),
+            ("Color", &["ICC profile", "Objects", "Spot inks", "Max. CMYK"]),
+            ("Text", &["Live text", "Fonts", "Rich black"]),
+            ("Print", &["Min. line", "Transparency", "Overprint", "White OP"]),
+        ]
+    } else if width >= 520. {
+        &[
+            ("Page & images", &["Size basis", "Bleed", "Images", "Image PPI", "Min. line"]),
+            ("Color", &["ICC profile", "Objects", "Spot inks", "Max. CMYK", "Transparency"]),
+            ("Text & print", &["Live text", "Fonts", "Rich black", "Overprint", "White OP"]),
+        ]
+    } else {
+        &[
+            ("Page & print", &["Size basis", "Bleed", "Images · PPI", "Min. line", "Transparency", "Overprint", "White OP"]),
+            ("Color & text", &["ICC profile", "Objects", "Spot inks", "Max. CMYK", "Live text", "Fonts", "Rich black"]),
+        ]
+    }
+}
+
+// Use the full pane width. When space is tight, shrink the longest values first.
+fn fit_columns(widths: &mut [f32], available: f32) {
+    let gaps = COLUMN_GAP * (widths.len() - 1) as f32;
+    let mut remaining = available - gaps;
+    let spare = (remaining - widths.iter().sum::<f32>()) / widths.len() as f32;
+    if spare >= 0. {
+        for width in widths {
+            *width += spare;
+        }
+        return;
+    }
+    let mut order = [0, 1, 2, 3, 4];
+    let order = &mut order[..widths.len()];
+    order.sort_unstable_by(|&a, &b| widths[a].total_cmp(&widths[b]));
+    for (i, &col) in order.iter().enumerate() {
+        let share = remaining / (widths.len() - i) as f32;
+        widths[col] = widths[col].min(share);
+        remaining -= widths[col];
+    }
+}
+
+pub fn panel_height(width: f32) -> f32 {
+    let rows = groups(width).iter().map(|(_, keys)| keys.len()).max().unwrap_or(0);
+    HEADER_HEIGHT + ROW_HEIGHT * rows as f32
+}
+
+// The same checks as the export, arranged to keep all production values in view.
+pub fn columns(
+    ui: &mut Ui,
+    area: Rect,
+    path: &std::path::Path,
+    report: &Report,
+    index: usize,
+    cells: &[String; 6],
+    limit: u32,
+) -> Option<Highlight> {
+    let page = &report.pages[index];
+    let colors = palette(ui.visuals().dark_mode);
+    let p = ui.painter_at(area);
+    let groups = groups(area.width());
+    let Ok(art) = &page.artwork else {
+        fit(
+            &p,
+            area.left(),
+            area.top() + 14.,
+            area.width(),
+            &cells[4],
+            FontId::proportional(14.),
+            colors.status[ERROR].text,
+        );
+        return None;
+    };
+
+    let (mut objects, names) = ink_names(&art.checks);
+    let mut rows = vec![("Spot inks", names, 0), ("Images", art.images.to_string(), 0)];
+    for (label, mut value, mut level) in values(report, page, cells, limit) {
+        let label = match label {
+            "Size, mm" => {
+                value = page.size_source.into();
+                "Size basis"
+            }
+            l if l.starts_with("Bleed") => {
+                if let Some(b) = page.bleed_mm {
+                    value.push_str(" mm");
+                    if b.iter().any(|v| *v < 0.) {
+                        level = ERROR
+                    } else if b.contains(&0.) {
+                        level = WARN
+                    }
+                } else if page.size_source == "TrimBox" {
+                    level = WARN
+                }
+                "Bleed"
+            }
+            "Image PPI" if groups.len() == 2 => {
+                if art.images > 0 {
+                    value = format!("{} · {value}", art.images);
+                }
+                "Images · PPI"
+            }
+            "Object colors" => {
+                if !objects.is_empty() {
+                    value = std::mem::take(&mut objects);
+                }
+                "Objects"
+            }
+            "Max. CMYK" => {
+                if art.checks.max_cmyk.is_some_and(|v| v > 300.0001) {
+                    level = WARN
+                }
+                "Max. CMYK"
+            }
+            "Fonts" if level == ERROR => {
+                value = art.checks.missing_fonts.iter().cloned().collect::<Vec<_>>().join(", ");
+                "Missing fonts"
+            }
+            "Min. line width" => "Min. line",
+            "Rich black text" => "Rich black",
+            "White overprint" => "White OP",
+            l => l,
+        };
+        if value == "None detected" {
+            value = "No".into();
+        }
+        if value == "Incomplete data" {
+            value = "Unknown".into();
+        }
+        rows.push((label, value, level));
+    }
+    let mut widths = [124.0_f32; 5];
+    let widths = &mut widths[..groups.len()];
+    let mut fields = Vec::with_capacity(rows.len());
+    for (key, value, level) in &rows {
+        let slot = if *key == "Missing fonts" { "Fonts" } else { *key };
+        let Some(col) = groups.iter().position(|(_, labels)| labels.contains(&slot)) else {
+            continue;
+        };
+        let label = p.layout_no_wrap(key.to_string(), FontId::proportional(12.), colors.muted);
+        let tone = if *level == ERROR { colors.status[ERROR] } else { colors.warning };
+        let ink = if *level > 1 { tone.text } else { colors.ink };
+        let font = if *key == "ICC profile" { FontId::proportional(12.) } else { FontId::monospace(12.) };
+        let val = fitted_text(&p, area.width(), value, font.clone(), ink);
+        widths[col] = widths[col].max((label.size().x + 15. + val.size().x).ceil());
+        fields.push((slot, *key, value, *level, label, val, font, ink, tone));
+    }
+    fit_columns(widths, area.width());
+    let mut x = area.left();
+    let mut highlight = None;
+    for ((title, labels), &width) in groups.iter().zip(widths.iter()) {
+        let y = area.top();
+        text(&p, x, y + 8., title, 13., colors.ink);
+        for (i, slot) in labels.iter().enumerate() {
+            let Some((_, key, value, level, label, val, font, ink, tone)) = fields.iter().find(|r| r.0 == *slot) else {
+                continue;
+            };
+            let bounds = rect(x, y + HEADER_HEIGHT + ROW_HEIGHT * i as f32, width, ROW_HEIGHT);
+            let item = ui.interact(bounds, ui.id().with(("property", path, index, key)), Sense::hover());
+            let center = bounds.center().y;
+            let warn = *level > 1;
+            let room = width - label.size().x - 15.;
+            let val = if val.size().x > room {
+                fitted_text(&p, room, value, font.clone(), *ink)
+            } else {
+                val.clone()
+            };
+            let at = pos2(x + label.size().x + 11., center - val.size().y * 0.5);
+            let target = item.hovered().then(|| locate(key, page, limit)).flatten();
+            if target.is_some() {
+                highlight = target;
+                p.rect_filled(bounds.expand2(vec2(3., -1.)), 3, colors.grey);
+            }
+            if warn {
+                let chip = rect(at.x - 4., center - 9., val.size().x + 8., 18.);
+                tone.badge(&p, chip, 5, if item.hovered() { 0.86 } else { 0.48 });
+            }
+            p.galley(pos2(x, center - label.size().y * 0.5), label.clone(), colors.muted);
+            p.galley(at, val, *ink);
+        }
+        x += width + COLUMN_GAP;
+    }
+    highlight
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_width_columns_reduce_height_without_losing_checks() {
+        let keys = |w| {
+            let mut keys = std::collections::BTreeSet::new();
+            for (_, labels) in groups(w) {
+                for &label in *labels {
+                    if label == "Images · PPI" {
+                        assert!(keys.insert("Images") && keys.insert("Image PPI"));
+                    } else {
+                        assert!(keys.insert(label));
+                    }
+                }
+            }
+            keys
+        };
+        for (w, n, h) in [(460., 2, 151.), (600., 3, 113.), (720., 4, 94.), (960., 5, 75.)] {
+            assert_eq!(groups(w).len(), n);
+            assert_eq!(panel_height(w), h);
+            assert_eq!(keys(w), keys(600.));
+            for longest in [150., 600.] {
+                let mut widths = vec![124.; n];
+                widths[1] = longest;
+                fit_columns(&mut widths, w);
+                let total = widths.iter().sum::<f32>() + (n - 1) as f32 * COLUMN_GAP;
+                assert!((total - w).abs() < 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn named_plates_exclude_process_and_registration_channels() {
+        let mut checks = iksap::Checks::default();
+        checks.colors.extend(["DeviceN · Cyan, Varnish, PANTONE 186 C", "Spot · Varnish",
+            "Spot · All", "Spot · None"].map(String::from));
+        let (spaces, names) = ink_names(&checks);
+        assert_eq!(names, "PANTONE 186 C, Varnish");
+        assert_eq!(spaces, "CMYK, Registration, Spot");
+    }
 
     fn clean_page() -> Page {
         let mut art = iksap::Artwork::default();
@@ -324,7 +596,7 @@ mod tests {
         let (msg, color) = summary(&r, 0, 300);
         assert!(msg.contains("Page 2") && msg.contains("BleedBox"));
         assert_eq!(color, ERROR);
-        let file = File { path: "test.pdf".into(), scan: Some(Ok(r)) };
+        let file = File { path: "test.pdf".into(), scan: Some(Ok(Document::Pdf(r,Default::default()))) };
         assert_eq!(status(&file, 300), ERROR);
     }
 
@@ -333,7 +605,7 @@ mod tests {
         let mut bad = clean_page();
         bad.artwork = Err("unreadable\nPage\t1".into());
         let r = Report { profiles: vec!["Profile\r\nEnd\t1".into()], pages: vec![clean_page(), bad] };
-        let file = File { path: "test.pdf".into(), scan: Some(Ok(r)) };
+        let file = File { path: "test.pdf".into(), scan: Some(Ok(Document::Pdf(r,Default::default()))) };
         let mut out = Vec::new();
         write_preview(&mut out, &file, 300).unwrap();
         let result = String::from_utf8(out).unwrap();
@@ -350,12 +622,12 @@ mod tests {
             page.artwork.as_mut().unwrap().ppi = Some((250., 300.));
         }
         let r = Report { profiles: vec!["ICC".into()], pages };
-        let mut file = File { path: "test.pdf".into(), scan: Some(Ok(r)) };
+        let mut file = File { path: "test.pdf".into(), scan: Some(Ok(Document::Pdf(r,Default::default()))) };
         assert_eq!(status(&file, 250), 1);
         assert!(quick_note(&file, 250).contains("Passed"));
         assert_eq!(status(&file, 251), WARN);
         assert!(quick_note(&file, 251).contains("More findings · 3"));
-        let r = file.scan.as_mut().unwrap().as_mut().unwrap();
+        let Some(Ok(Document::Pdf(r,_))) = &mut file.scan else { unreachable!() };
         r.pages[7].bleed_mm = Some([3., 3., -1., 3.]);
         assert_eq!(status(&file, 251), ERROR);
         let note = quick_note(&file, 251);

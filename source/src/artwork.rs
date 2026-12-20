@@ -136,6 +136,7 @@ impl Artwork {
     }
 
     fn image(&mut self, doc: &Document, dict: &Dictionary, Scale(a, b, c, d): Scale) -> Result<()> {
+        self.images += 1;
         let pixels = |key: &[u8], short: &[u8]| {
             dict.get_deref(key, doc).or_else(|_| dict.get_deref(short, doc))?.as_float_f64()
         };
